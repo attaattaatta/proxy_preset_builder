@@ -17,7 +17,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.1.36"
-tweaker_current_version="0.24.2"
+tweaker_current_version="0.25.0"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -577,6 +577,7 @@ else
 	ispmanager_enable_sites_tweaks_func
 	ispmanager_switch_cgi_mod_func
 	ispmanager_tweak_php_and_mysql_settings_func
+	tweak_innodb_buffer_pool_func
 	ispmanager_tweak_nginx_apache_php_fpm_func
 	tweak_nginx_params_func
 	tweak_add_nginx_bad_robot_conf_func
@@ -2168,6 +2169,202 @@ if [[ -f $MGR_BIN ]]; then
 		esac
 	done
 fi
+}
+
+# tweak innodb_buffer_pool_size
+tweak_innodb_buffer_pool_func() {
+
+	echo
+	printf "\n${YC}Tweaking ${GC}innodb_buffer_pool_size${NC}\n"
+
+	local mem_total_mb=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 ))
+	local max_allowed_mb=$(( mem_total_mb * 70 / 100 ))
+	local chunk_mb=128
+
+	local -a ISP_MYSQL=()
+	if [[ -f $MGR_BIN ]]; then
+		mapfile -t ISP_MYSQL < <($MGR_CTL db.server 2>/dev/null | grep -E 'type=mysql' | awk '{print $2}' | grep -o -P '(?<=name=).*')
+	fi
+
+	local -a INST_KIND=() INST_ID=() INST_NAME=() INST_ISP=() INST_CUR=() INST_DATA=() INST_SRC=()
+
+	# Docker
+	if command -v docker &>/dev/null; then
+		while read -r cid cname image; do
+			echo "$image" | grep -qiE 'percona|mysql|mariadb' || continue
+			docker exec "$cid" mysql -e "SELECT 1;" &>/dev/null || continue
+
+			local c d isp="" nm
+			c=$(docker exec "$cid" mysql -N -e "SELECT @@innodb_buffer_pool_size;" 2>/dev/null)
+			d=$(docker exec "$cid" mysql -N -e "
+				SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.TABLES
+				WHERE engine='InnoDB' AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys');" 2>/dev/null)
+			[[ ! "$c" =~ ^[0-9]+$ ]] && c=0
+			[[ ! "$d" =~ ^[0-9]+$ ]] && d=0
+			for nm in "${ISP_MYSQL[@]}"; do [[ "$nm" == "$cname" ]] && isp="$nm" && break; done
+
+			INST_KIND+=("docker"); INST_ID+=("$cid"); INST_NAME+=("$image [$cname]")
+			INST_ISP+=("$isp"); INST_CUR+=("$c"); INST_DATA+=("$d"); INST_SRC+=("information_schema")
+		done < <(docker ps --format '{{.ID}} {{.Names}} {{.Image}}')
+	fi
+
+	# Local MySQL
+	if command -v mysql &>/dev/null && mysql -e "SELECT 1;" &>/dev/null; then
+		local c d isp="" nm
+		c=$(mysql -N -e "SELECT @@innodb_buffer_pool_size;" 2>/dev/null)
+		d=$(mysql -N -e "
+			SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.TABLES
+			WHERE engine='InnoDB' AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys');" 2>/dev/null)
+		[[ ! "$c" =~ ^[0-9]+$ ]] && c=0
+		[[ ! "$d" =~ ^[0-9]+$ ]] && d=0
+		for nm in "${ISP_MYSQL[@]}"; do [[ "$nm" =~ ^(mysql|mariadb|native) ]] && isp="$nm" && break; done
+
+		if [[ "$d" -gt 0 || "$c" -gt 0 ]]; then
+			INST_KIND+=("local"); INST_ID+=(""); INST_NAME+=("local MySQL")
+			INST_ISP+=("$isp"); INST_CUR+=("$c"); INST_DATA+=("$d"); INST_SRC+=("information_schema")
+		fi
+	fi
+
+	# Fallback du
+	if [[ ! " ${INST_KIND[*]} " =~ " local " ]] && [[ -d /var/lib/mysql ]]; then
+		local du_data isp="" nm
+		du_data=$(find /var/lib/mysql \( -name '*.ibd' -o -name 'ibdata1' \) -exec du -b {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
+		if [[ "${du_data:-0}" -gt 0 ]]; then
+			for nm in "${ISP_MYSQL[@]}"; do [[ "$nm" =~ ^(mysql|mariadb|native) ]] && isp="$nm" && break; done
+			INST_KIND+=("local"); INST_ID+=(""); INST_NAME+=("local MySQL (no DB access)")
+			INST_ISP+=("$isp"); INST_CUR+=("0"); INST_DATA+=("$du_data"); INST_SRC+=("du on .ibd+ibdata1")
+		fi
+	fi
+
+	if [[ ${#INST_KIND[@]} -eq 0 ]]; then
+		printf "${YC}WARNING${NC} - no MySQL instances found, ${YC}skipping${NC}\n"
+		return 0
+	fi
+
+	local -a INST_TARGET_MB=() INST_SKIP=()
+	printf "\nFound ${GC}%d${NC} MySQL instance(s):\n" "${#INST_KIND[@]}"
+	for i in "${!INST_KIND[@]}"; do
+		local data_mb=$(( INST_DATA[$i] / 1024 / 1024 ))
+		local tmb
+		if [[ $(( data_mb * 120 / 100 )) -lt $max_allowed_mb ]]; then
+			tmb=$(( data_mb * 120 / 100 ))
+		else
+			tmb=$max_allowed_mb
+		fi
+		tmb=$(( (tmb / chunk_mb) * chunk_mb ))
+		[[ $tmb -lt $chunk_mb ]] && tmb=$chunk_mb
+		INST_TARGET_MB+=("$tmb")
+
+		local skip=0
+		if [[ "${INST_CUR[$i]}" -gt 0 ]]; then
+			local tb=$(( tmb * 1024 * 1024 )) cur=${INST_CUR[$i]} dp
+			if [[ $tb -ge $cur ]]; then dp=$(( (tb - cur) * 100 / cur )); else dp=$(( (cur - tb) * 100 / cur )); fi
+			[[ $dp -le 10 ]] && skip=1
+		fi
+		INST_SKIP+=("$skip")
+
+		printf "\n${GC}[%d/%d]${NC} %s\n" "$((i+1))" "${#INST_KIND[@]}" "${INST_NAME[$i]}"
+		[[ -n "${INST_ISP[$i]}" ]] && printf "    ISP Manager: ${GC}%s${NC}\n" "${INST_ISP[$i]}"
+		printf "    RAM: ${GC}%s MB${NC} (70%% cap: ${GC}%s MB${NC})\n" "$mem_total_mb" "$max_allowed_mb"
+		printf "    data (${INST_SRC[$i]}): ${GC}%s MB${NC}\n" "$data_mb"
+		printf "    current: ${GC}%s MB${NC}  ->  target: ${GC}%s MB${NC}\n" "$(( INST_CUR[$i] / 1024 / 1024 ))" "$tmb"
+		[[ $skip -eq 1 ]] && printf "    ${YC}within 10%% tolerance - will be skipped${NC}\n"
+	done
+	echo
+
+	for i in "${!INST_KIND[@]}"; do
+		if [[ "${INST_SKIP[$i]}" == "1" ]]; then
+			printf "\n${GC}[%d/%d]${NC} %s - ${GC}skipped (within 10%% tolerance)${NC}\n" \
+				"$((i+1))" "${#INST_KIND[@]}" "${INST_NAME[$i]}"
+			continue
+		fi
+
+		local tmb=${INST_TARGET_MB[$i]} kind=${INST_KIND[$i]} cid=${INST_ID[$i]} isp=${INST_ISP[$i]}
+
+		echo
+		read -p "Set innodb_buffer_pool_size=${tmb}MB for [${INST_NAME[$i]}] (MySQL restart required) ? [Y/n]" -n 1 -r
+		echo
+		if [[ $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]]; then
+			printf "${YC}canceled${NC} for ${INST_NAME[$i]}\n"
+			continue
+		fi
+
+		local applied=0
+
+		# 1) ISP Manager
+		if [[ -n "$isp" ]]; then
+			printf "Applying via ISP Manager (%s)" "$isp"
+			if $MGR_CTL db.server.settings.edit plid="$isp" elid=innodb-buffer-pool-size \
+				name=innodb-buffer-pool-size value="${tmb}M" str_value="${tmb}M" sok=ok >/dev/null 2>&1; then
+				applied=1
+				printf " - ${GC}DONE${NC}\n"
+			else
+				printf " - ${RC}FAIL${NC}\n"
+			fi
+			# явный restart контейнера, если это docker
+			if [[ $applied -eq 1 && "$kind" == "docker" ]]; then
+				printf "Restarting docker container %s" "$cid"
+				docker restart "$cid" &>/dev/null && printf " - ${GC}DONE${NC}\n" || printf " - ${YC}FAIL${NC}\n"
+			fi
+		fi
+
+		# 2) Standalone Docker 
+		if [[ $applied -eq 0 && "$kind" == "docker" ]]; then
+			local cname cnf=""
+			cname=$(docker ps --filter "id=$cid" --format '{{.Names}}' 2>/dev/null)
+			[[ -n "$cname" && -f "/etc/ispmysql/$cname/custom.cnf" ]] && cnf="/etc/ispmysql/$cname/custom.cnf"
+			if [[ -z "$cnf" ]]; then
+				local cand
+				for cand in /etc/ispmysql/*/custom.cnf; do [[ -f "$cand" ]] && cnf="$cand" && break; done
+			fi
+			if [[ -n "$cnf" ]]; then
+				if grep -qE '^[[:space:]]*innodb_buffer_pool_size' "$cnf"; then
+					sed -i -E "s@^[[:space:]]*innodb_buffer_pool_size.*@innodb_buffer_pool_size=${tmb}M@i" "$cnf"
+				else
+					printf "\n[mysqld]\ninnodb_buffer_pool_size=${tmb}M\n" >> "$cnf"
+				fi
+				printf "Restarting docker container %s" "$cid"
+				docker restart "$cid" &>/dev/null && applied=1 && printf " - ${GC}DONE${NC}\n" || printf " - ${YC}FAIL${NC}\n"
+			fi
+		fi
+
+		# 3) Native
+		if [[ $applied -eq 0 && "$kind" == "local" ]]; then
+			local confs=(/etc/mysql/mysql.conf.d/mysqld.cnf /etc/mysql/mariadb.conf.d/50-server.cnf \
+			             /etc/my.cnf.d/mysql-server.cnf /etc/my.cnf.d/mariadb-server.cnf /etc/my.cnf)
+			local cnf
+			for cnf in "${confs[@]}"; do
+				[[ -f "$cnf" ]] || continue
+				if grep -qE '^[[:space:]]*innodb_buffer_pool_size' "$cnf"; then
+					sed -i -E "s@^[[:space:]]*innodb_buffer_pool_size.*@innodb_buffer_pool_size=${tmb}M@i" "$cnf"
+					applied=1; break
+				fi
+			done
+			if [[ $applied -eq 0 ]]; then
+				for cnf in "${confs[@]}"; do
+					[[ -f "$cnf" ]] || continue
+					if grep -q '^\[mysqld\]' "$cnf"; then
+						sed -i "/^\[mysqld\]/a innodb_buffer_pool_size=${tmb}M" "$cnf"
+					else
+						printf "\n[mysqld]\ninnodb_buffer_pool_size=${tmb}M\n" >> "$cnf"
+					fi
+					applied=1; break
+				done
+			fi
+			if [[ $applied -eq 1 ]]; then
+				systemctl restart mysql 2>/dev/null \
+					|| systemctl restart mysqld 2>/dev/null \
+					|| systemctl restart mariadb 2>/dev/null \
+					|| applied=0
+			fi
+		fi
+
+		if [[ $applied -eq 1 ]]; then
+			printf "innodb_buffer_pool_size=${tmb}MB for [%s] - ${GC}DONE${NC}\n" "${INST_NAME[$i]}"
+		else
+			printf "${RC}FAIL${NC} - could not apply for [%s]\n" "${INST_NAME[$i]}"
+		fi
+	done
 }
 
 # tweak isp manager fpm
