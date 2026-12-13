@@ -17,7 +17,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.1.36"
-tweaker_current_version="0.25.0"
+tweaker_current_version="0.25.1"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -2171,19 +2171,41 @@ if [[ -f $MGR_BIN ]]; then
 fi
 }
 
+# helper: mysql query inside docker container with MYSQL_ROOT_PASSWORD support
+_docker_mysql_q() {
+	local cid="$1"; shift
+	docker exec "$cid" sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" mysql -uroot "$@"' sh "$@" 2>/dev/null
+}
+
+# helper: mysql query inside docker container with MYSQL_ROOT_PASSWORD support
+_docker_mysql_q() {
+	local cid="$1"; shift
+	docker exec "$cid" sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" mysql -uroot "$@"' sh "$@" 2>/dev/null
+}
+
 # tweak innodb_buffer_pool_size
 tweak_innodb_buffer_pool_func() {
 
 	echo
-	printf "\n${YC}Tweaking ${GC}innodb_buffer_pool_size${NC}\n"
+	printf "\n${GC}Tweaking innodb_buffer_pool_size${NC}\n"
 
 	local mem_total_mb=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 ))
 	local max_allowed_mb=$(( mem_total_mb * 70 / 100 ))
 	local chunk_mb=128
+	local chunk_bytes=$(( chunk_mb * 1024 * 1024 ))
 
-	local -a ISP_MYSQL=()
+	declare -A ISP_KIND=()
 	if [[ -f $MGR_BIN ]]; then
-		mapfile -t ISP_MYSQL < <($MGR_CTL db.server 2>/dev/null | grep -E 'type=mysql' | awk '{print $2}' | grep -o -P '(?<=name=).*')
+		while IFS= read -r line; do
+			local nm
+			nm=$(echo "$line" | grep -oP '(?<=name=)\S+' | head -n1 | tr -d '"')
+			[[ -z "$nm" ]] && continue
+			if echo "$line" | grep -q 'docker=on'; then
+				ISP_KIND["$nm"]="docker"
+			else
+				ISP_KIND["$nm"]="native"
+			fi
+		done < <($MGR_CTL db.server 2>/dev/null | grep -E 'type=mysql')
 	fi
 
 	local -a INST_KIND=() INST_ID=() INST_NAME=() INST_ISP=() INST_CUR=() INST_DATA=() INST_SRC=()
@@ -2191,95 +2213,188 @@ tweak_innodb_buffer_pool_func() {
 	# Docker
 	if command -v docker &>/dev/null; then
 		while read -r cid cname image; do
+			[[ -z "$cid" ]] && continue
 			echo "$image" | grep -qiE 'percona|mysql|mariadb' || continue
-			docker exec "$cid" mysql -e "SELECT 1;" &>/dev/null || continue
-
-			local c d isp="" nm
-			c=$(docker exec "$cid" mysql -N -e "SELECT @@innodb_buffer_pool_size;" 2>/dev/null)
-			d=$(docker exec "$cid" mysql -N -e "
-				SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.TABLES
-				WHERE engine='InnoDB' AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys');" 2>/dev/null)
+			_docker_mysql_q "$cid" -e "SELECT 1;" >/dev/null 2>&1 || {
+				printf "${YC}skip${NC} docker %s [%s]: cannot connect\n" "$image" "$cname"
+				continue
+			}
+			local c d isp=""
+			c=$(_docker_mysql_q "$cid" -N -e "SELECT @@innodb_buffer_pool_size;")
+			d=$(_docker_mysql_q "$cid" -N -e "SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.TABLES WHERE engine='InnoDB' AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys');")
 			[[ ! "$c" =~ ^[0-9]+$ ]] && c=0
 			[[ ! "$d" =~ ^[0-9]+$ ]] && d=0
-			for nm in "${ISP_MYSQL[@]}"; do [[ "$nm" == "$cname" ]] && isp="$nm" && break; done
-
+			[[ "${ISP_KIND[$cname]:-}" == "docker" ]] && isp="$cname"
+			if [[ "$d" -eq 0 && "$c" -le $(( chunk_bytes * 2 )) ]]; then
+				printf "${YC}skip${NC} docker %s [%s]: empty (data=0MB, current=%dMB)\n" "$image" "$cname" "$(( c / 1024 / 1024 ))"
+				continue
+			fi
 			INST_KIND+=("docker"); INST_ID+=("$cid"); INST_NAME+=("$image [$cname]")
 			INST_ISP+=("$isp"); INST_CUR+=("$c"); INST_DATA+=("$d"); INST_SRC+=("information_schema")
 		done < <(docker ps --format '{{.ID}} {{.Names}} {{.Image}}')
 	fi
 
 	# Local MySQL
+	local local_ok=0
 	if command -v mysql &>/dev/null && mysql -e "SELECT 1;" &>/dev/null; then
+		local_ok=1
 		local c d isp="" nm
 		c=$(mysql -N -e "SELECT @@innodb_buffer_pool_size;" 2>/dev/null)
-		d=$(mysql -N -e "
-			SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.TABLES
-			WHERE engine='InnoDB' AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys');" 2>/dev/null)
+		d=$(mysql -N -e "SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.TABLES WHERE engine='InnoDB' AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys');" 2>/dev/null)
 		[[ ! "$c" =~ ^[0-9]+$ ]] && c=0
 		[[ ! "$d" =~ ^[0-9]+$ ]] && d=0
-		for nm in "${ISP_MYSQL[@]}"; do [[ "$nm" =~ ^(mysql|mariadb|native) ]] && isp="$nm" && break; done
-
-		if [[ "$d" -gt 0 || "$c" -gt 0 ]]; then
+		for nm in "${!ISP_KIND[@]}"; do
+			[[ "${ISP_KIND[$nm]}" == "native" ]] && isp="$nm" && break
+		done
+		if [[ "$d" -eq 0 && "$c" -le $(( chunk_bytes * 2 )) ]]; then
+			printf "${YC}skip${NC} local MySQL: empty (data=0MB, current=%dMB)\n" "$(( c / 1024 / 1024 ))"
+		else
 			INST_KIND+=("local"); INST_ID+=(""); INST_NAME+=("local MySQL")
 			INST_ISP+=("$isp"); INST_CUR+=("$c"); INST_DATA+=("$d"); INST_SRC+=("information_schema")
 		fi
 	fi
 
 	# Fallback du
-	if [[ ! " ${INST_KIND[*]} " =~ " local " ]] && [[ -d /var/lib/mysql ]]; then
+	if [[ $local_ok -eq 0 && ${#INST_KIND[@]} -eq 0 && -d /var/lib/mysql ]]; then
 		local du_data isp="" nm
 		du_data=$(find /var/lib/mysql \( -name '*.ibd' -o -name 'ibdata1' \) -exec du -b {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
 		if [[ "${du_data:-0}" -gt 0 ]]; then
-			for nm in "${ISP_MYSQL[@]}"; do [[ "$nm" =~ ^(mysql|mariadb|native) ]] && isp="$nm" && break; done
+			for nm in "${!ISP_KIND[@]}"; do
+				[[ "${ISP_KIND[$nm]}" == "native" ]] && isp="$nm" && break
+			done
 			INST_KIND+=("local"); INST_ID+=(""); INST_NAME+=("local MySQL (no DB access)")
 			INST_ISP+=("$isp"); INST_CUR+=("0"); INST_DATA+=("$du_data"); INST_SRC+=("du on .ibd+ibdata1")
 		fi
 	fi
 
 	if [[ ${#INST_KIND[@]} -eq 0 ]]; then
-		printf "${YC}WARNING${NC} - no MySQL instances found, ${YC}skipping${NC}\n"
+		printf "\n${GC}No MySQL instances with data found, nothing to tune${NC}\n"
 		return 0
 	fi
 
-	local -a INST_TARGET_MB=() INST_SKIP=()
-	printf "\nFound ${GC}%d${NC} MySQL instance(s):\n" "${#INST_KIND[@]}"
+	# --- pass 1: want (1.2×data, capped at 70% RAM) ---
+	local -a WANT_MB=() TARGET_MB=() INST_SKIP=()
+	local total_want=0 total_current_mb=0
 	for i in "${!INST_KIND[@]}"; do
 		local data_mb=$(( INST_DATA[$i] / 1024 / 1024 ))
-		local tmb
+		local cur_mb=$(( INST_CUR[$i] / 1024 / 1024 ))
+		local want
 		if [[ $(( data_mb * 120 / 100 )) -lt $max_allowed_mb ]]; then
-			tmb=$(( data_mb * 120 / 100 ))
+			want=$(( data_mb * 120 / 100 ))
 		else
-			tmb=$max_allowed_mb
+			want=$max_allowed_mb
 		fi
-		tmb=$(( (tmb / chunk_mb) * chunk_mb ))
-		[[ $tmb -lt $chunk_mb ]] && tmb=$chunk_mb
-		INST_TARGET_MB+=("$tmb")
+		want=$(( (want / chunk_mb) * chunk_mb ))
+		[[ $want -lt $chunk_mb ]] && want=$chunk_mb
+		WANT_MB+=("$want")
+		total_want=$(( total_want + want ))
+		total_current_mb=$(( total_current_mb + cur_mb ))
+	done
 
+	# --- pass 2: allocation ---
+	if [[ $total_want -le $max_allowed_mb ]]; then
+		for i in "${!INST_KIND[@]}"; do
+			TARGET_MB+=("${WANT_MB[$i]}")
+		done
+	else
+		# equal split (water-filling, capped at want)
+		local -a alloc=()
+		local -a active=()
+		for i in "${!INST_KIND[@]}"; do active+=("$i"); done
+		local active_count=${#active[@]}
+		local remaining_budget=$max_allowed_mb
+
+		while [[ $active_count -gt 0 ]]; do
+			local share=$(( remaining_budget / active_count ))
+			share=$(( (share / chunk_mb) * chunk_mb ))
+			if [[ $share -lt $chunk_mb ]]; then
+				printf "${RC}cannot fit %d instances in %d MB budget (min %d MB each)${NC}\n" \
+					"$active_count" "$remaining_budget" "$chunk_mb"
+				for idx in "${active[@]}"; do alloc[$idx]=$chunk_mb; done
+				break
+			fi
+			local -a new_active=()
+			local capped_any=0
+			for idx in "${active[@]}"; do
+				if [[ ${WANT_MB[$idx]} -le $share ]]; then
+					alloc[$idx]=${WANT_MB[$idx]}
+					remaining_budget=$(( remaining_budget - ${WANT_MB[$idx]} ))
+					capped_any=1
+				else
+					new_active+=("$idx")
+				fi
+			done
+			if [[ $capped_any -eq 0 ]]; then
+				for idx in "${active[@]}"; do alloc[$idx]=$share; done
+				break
+			fi
+			active=("${new_active[@]}")
+			active_count=${#active[@]}
+		done
+
+		for i in "${!INST_KIND[@]}"; do TARGET_MB+=("${alloc[$i]}"); done
+	fi
+
+	# --- pass 3: tolerance (±10% -> skip) ---
+	local total_target=0
+	for i in "${!INST_KIND[@]}"; do
+		total_target=$(( total_target + TARGET_MB[$i] ))
 		local skip=0
 		if [[ "${INST_CUR[$i]}" -gt 0 ]]; then
-			local tb=$(( tmb * 1024 * 1024 )) cur=${INST_CUR[$i]} dp
+			local tb=$(( TARGET_MB[$i] * 1024 * 1024 )) cur=${INST_CUR[$i]} dp
 			if [[ $tb -ge $cur ]]; then dp=$(( (tb - cur) * 100 / cur )); else dp=$(( (cur - tb) * 100 / cur )); fi
 			[[ $dp -le 10 ]] && skip=1
 		fi
 		INST_SKIP+=("$skip")
-
-		printf "\n${GC}[%d/%d]${NC} %s\n" "$((i+1))" "${#INST_KIND[@]}" "${INST_NAME[$i]}"
-		[[ -n "${INST_ISP[$i]}" ]] && printf "    ISP Manager: ${GC}%s${NC}\n" "${INST_ISP[$i]}"
-		printf "    RAM: ${GC}%s MB${NC} (70%% cap: ${GC}%s MB${NC})\n" "$mem_total_mb" "$max_allowed_mb"
-		printf "    data (${INST_SRC[$i]}): ${GC}%s MB${NC}\n" "$data_mb"
-		printf "    current: ${GC}%s MB${NC}  ->  target: ${GC}%s MB${NC}\n" "$(( INST_CUR[$i] / 1024 / 1024 ))" "$tmb"
-		[[ $skip -eq 1 ]] && printf "    ${YC}within 10%% tolerance - will be skipped${NC}\n"
 	done
+
+	# --- overview ---
+	printf "\nBudget (70%% of %s MB RAM):${GC} %s MB${NC}\n" "$mem_total_mb" "$max_allowed_mb"
+	printf "Found ${GC}%d${NC} MySQL instance(s):\n" "${#INST_KIND[@]}"
+
+	for i in "${!INST_KIND[@]}"; do
+		local data_mb=$(( INST_DATA[$i] / 1024 / 1024 ))
+		local cur_mb=$(( INST_CUR[$i] / 1024 / 1024 ))
+		local cur_disp
+		if [[ "${INST_CUR[$i]}" -eq 0 ]]; then cur_disp="n/a"; else cur_disp="${cur_mb} MB"; fi
+
+		printf "\n${GC}[%d/%d]${NC} %s\n" "$(( i + 1 ))" "${#INST_KIND[@]}" "${INST_NAME[$i]}"
+		[[ -n "${INST_ISP[$i]}" ]] && printf "    ISP Manager: ${GC}%s${NC}\n" "${INST_ISP[$i]}"
+		printf "    data (${INST_SRC[$i]}): ${GC}%s MB${NC}\n" "$data_mb"
+		printf "    current: ${GC}%s${NC}  ->  target: ${GC}%s MB${NC}\n" "$cur_disp" "${TARGET_MB[$i]}"
+
+		if [[ "${TARGET_MB[$i]}" -ne "${WANT_MB[$i]}" ]]; then
+			printf "    (want: ${YC}%s MB${NC}, equal-split budget)\n" "${WANT_MB[$i]}"
+		fi
+		if [[ "${INST_CUR[$i]}" -gt 0 && $cur_mb -gt "${TARGET_MB[$i]}" ]]; then
+			printf "    (will shrink, frees %s MB)\n" "$(( cur_mb - TARGET_MB[$i] ))"
+		fi
+		[[ "${INST_SKIP[$i]}" == "1" ]] && printf "    ${YC}within 10%% tolerance - will be skipped${NC}\n"
+	done
+
+	# --- summary ---
+	printf "\n────────────────────────────────────────\n"
+	printf "Budget (70%% RAM): ${GC}	%s MB${NC}\n" "$max_allowed_mb"
+	[[ $total_want -gt $max_allowed_mb ]] && printf "Want total:${YC}		%s MB${NC} (exceeds budget)\n" "$total_want"
+	if [[ $total_target -le $max_allowed_mb ]]; then
+		printf "Target total:${GC}		%s MB${NC} ≤ %s MB ${GC}OK${NC}\n" "$total_target" "$max_allowed_mb"
+	else
+		printf "Target total:${RC}		%s MB > %s MB${NC}\n" "$total_target" "$max_allowed_mb"
+	fi
+	[[ $total_current_mb -gt $max_allowed_mb ]] && \
+		printf "${YC}Current total:		%s MB already exceeds budget${NC}\n" "$total_current_mb"
+	printf "────────────────────────────────────────\n"
 	echo
 
+	# --- ask + apply per instance ---
 	for i in "${!INST_KIND[@]}"; do
 		if [[ "${INST_SKIP[$i]}" == "1" ]]; then
 			printf "\n${GC}[%d/%d]${NC} %s - ${GC}skipped (within 10%% tolerance)${NC}\n" \
-				"$((i+1))" "${#INST_KIND[@]}" "${INST_NAME[$i]}"
+				"$(( i + 1 ))" "${#INST_KIND[@]}" "${INST_NAME[$i]}"
 			continue
 		fi
 
-		local tmb=${INST_TARGET_MB[$i]} kind=${INST_KIND[$i]} cid=${INST_ID[$i]} isp=${INST_ISP[$i]}
+		local tmb=${TARGET_MB[$i]} kind=${INST_KIND[$i]} cid=${INST_ID[$i]} isp=${INST_ISP[$i]}
 
 		echo
 		read -p "Set innodb_buffer_pool_size=${tmb}MB for [${INST_NAME[$i]}] (MySQL restart required) ? [Y/n]" -n 1 -r
@@ -2301,22 +2416,17 @@ tweak_innodb_buffer_pool_func() {
 			else
 				printf " - ${RC}FAIL${NC}\n"
 			fi
-			# явный restart контейнера, если это docker
 			if [[ $applied -eq 1 && "$kind" == "docker" ]]; then
 				printf "Restarting docker container %s" "$cid"
 				docker restart "$cid" &>/dev/null && printf " - ${GC}DONE${NC}\n" || printf " - ${YC}FAIL${NC}\n"
 			fi
 		fi
 
-		# 2) Standalone Docker 
+		# 2) Standalone Docker
 		if [[ $applied -eq 0 && "$kind" == "docker" ]]; then
 			local cname cnf=""
 			cname=$(docker ps --filter "id=$cid" --format '{{.Names}}' 2>/dev/null)
 			[[ -n "$cname" && -f "/etc/ispmysql/$cname/custom.cnf" ]] && cnf="/etc/ispmysql/$cname/custom.cnf"
-			if [[ -z "$cnf" ]]; then
-				local cand
-				for cand in /etc/ispmysql/*/custom.cnf; do [[ -f "$cand" ]] && cnf="$cand" && break; done
-			fi
 			if [[ -n "$cnf" ]]; then
 				if grep -qE '^[[:space:]]*innodb_buffer_pool_size' "$cnf"; then
 					sed -i -E "s@^[[:space:]]*innodb_buffer_pool_size.*@innodb_buffer_pool_size=${tmb}M@i" "$cnf"
@@ -2325,6 +2435,14 @@ tweak_innodb_buffer_pool_func() {
 				fi
 				printf "Restarting docker container %s" "$cid"
 				docker restart "$cid" &>/dev/null && applied=1 && printf " - ${GC}DONE${NC}\n" || printf " - ${YC}FAIL${NC}\n"
+			else
+				printf "${YC}cannot find custom.cnf, trying SET GLOBAL (non-persistent)${NC}\n"
+				if _docker_mysql_q "$cid" -e "SET GLOBAL innodb_buffer_pool_size=${tmb}*1024*1024;" >/dev/null 2>&1; then
+					applied=1
+					printf "innodb_buffer_pool_size via SET GLOBAL for [%s] - ${GC}DONE (non-persistent)${NC}\n" "${INST_NAME[$i]}"
+				else
+					printf "${RC}FAIL${NC} for [%s] - MySQL <5.7 requires manual cnf edit\n" "${INST_NAME[$i]}"
+				fi
 			fi
 		fi
 
@@ -2344,7 +2462,7 @@ tweak_innodb_buffer_pool_func() {
 				for cnf in "${confs[@]}"; do
 					[[ -f "$cnf" ]] || continue
 					if grep -q '^\[mysqld\]' "$cnf"; then
-						sed -i "/^\[mysqld\]/a innodb_buffer_pool_size=${tmb}M" "$cnf"
+						sed -i "0,/^\[mysqld\]/s//[mysqld]\ninnodb_buffer_pool_size=${tmb}M/" "$cnf"
 					else
 						printf "\n[mysqld]\ninnodb_buffer_pool_size=${tmb}M\n" >> "$cnf"
 					fi
