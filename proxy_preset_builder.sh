@@ -17,7 +17,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.1.36"
-tweaker_current_version="0.25.2"
+tweaker_current_version="0.26.0"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -1928,6 +1928,8 @@ if [[ -f $MGR_BIN ]]; then
 			$MGR_CTL phpextensions.resume plid=$1 elid=memcache elname=memcache sok=ok
 			$MGR_CTL phpextensions.install plid=$1 elid=memcached elname=memcached sok=ok
 			$MGR_CTL phpextensions.resume plid=$1 elid=memcached elname=memcached sok=ok
+			$MGR_CTL phpextensions.install plid=$1 elid=redis elname=redis sok=ok
+			$MGR_CTL phpextensions.resume plid=$1 elid=redis elname=redis sok=ok
 			$MGR_CTL phpextensions.install plid=$1 elid=mysql elname=mysql sok=ok
 			$MGR_CTL phpextensions.resume plid=$1 elid=mysql elname=mysql sok=ok
 			$MGR_CTL phpextensions.install plid=$1 elid=xsl elname=xsl sok=ok
@@ -2169,12 +2171,6 @@ if [[ -f $MGR_BIN ]]; then
 		esac
 	done
 fi
-}
-
-# helper: mysql query inside docker container with MYSQL_ROOT_PASSWORD support
-_docker_mysql_q() {
-	local cid="$1"; shift
-	docker exec "$cid" sh -c 'MYSQL_PWD="${MYSQL_ROOT_PASSWORD:-}" mysql -uroot "$@"' sh "$@" 2>/dev/null
 }
 
 # helper: mysql query inside docker container with MYSQL_ROOT_PASSWORD support
