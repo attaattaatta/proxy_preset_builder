@@ -17,7 +17,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.1.36"
-tweaker_current_version="0.25.1"
+tweaker_current_version="0.25.2"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -2410,7 +2410,7 @@ tweak_innodb_buffer_pool_func() {
 		if [[ -n "$isp" ]]; then
 			printf "Applying via ISP Manager (%s)" "$isp"
 			if $MGR_CTL db.server.settings.edit plid="$isp" elid=innodb-buffer-pool-size \
-				name=innodb-buffer-pool-size value="${tmb}M" str_value="${tmb}M" sok=ok >/dev/null 2>&1; then
+   				name=innodb-buffer-pool-size value="$((tmb * 1024 * 1024))" int_value="$((tmb * 1024 * 1024))" sok=ok >/dev/null 2>&1; then
 				applied=1
 				printf " - ${GC}DONE${NC}\n"
 			else
