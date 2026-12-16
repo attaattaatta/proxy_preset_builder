@@ -2180,8 +2180,6 @@ _docker_mysql_q() {
 }
 
 # tweak innodb_buffer_pool_size
-
-# tweak innodb_buffer_pool_size
 tweak_innodb_buffer_pool_func() {
 
 	echo
@@ -2423,7 +2421,6 @@ tweak_innodb_buffer_pool_func() {
 	[[ $total_current_mb -gt $max_allowed_mb ]] && \
 		printf "${YC}Current total:		%s MB already exceeds budget${NC}\n" "$total_current_mb"
 	printf "────────────────────────────────────────\n"
-	echo
 
 	# --- ask + apply per instance ---
 	for i in "${!INST_KIND[@]}"; do
