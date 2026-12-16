@@ -17,7 +17,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.1.36"
-tweaker_current_version="0.26.0"
+tweaker_current_version="0.26.1"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -2180,6 +2180,8 @@ _docker_mysql_q() {
 }
 
 # tweak innodb_buffer_pool_size
+
+# tweak innodb_buffer_pool_size
 tweak_innodb_buffer_pool_func() {
 
 	echo
@@ -2204,7 +2206,7 @@ tweak_innodb_buffer_pool_func() {
 		done < <($MGR_CTL db.server 2>/dev/null | grep -E 'type=mysql')
 	fi
 
-	local -a INST_KIND=() INST_ID=() INST_NAME=() INST_ISP=() INST_CUR=() INST_DATA=() INST_SRC=()
+	local -a INST_KIND=() INST_ID=() INST_NAME=() INST_ISP=() INST_CUR=() INST_DATA=() INST_SRC=() INST_STEP=()
 
 	# Docker
 	if command -v docker &>/dev/null; then
@@ -2215,18 +2217,30 @@ tweak_innodb_buffer_pool_func() {
 				printf "${YC}skip${NC} docker %s [%s]: cannot connect\n" "$image" "$cname"
 				continue
 			}
-			local c d isp=""
+
+			local c d isp="" chunk instances step
 			c=$(_docker_mysql_q "$cid" -N -e "SELECT @@innodb_buffer_pool_size;")
 			d=$(_docker_mysql_q "$cid" -N -e "SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.TABLES WHERE engine='InnoDB' AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys');")
+			chunk=$(_docker_mysql_q "$cid" -N -e "SELECT @@innodb_buffer_pool_chunk_size;" 2>/dev/null)
+			instances=$(_docker_mysql_q "$cid" -N -e "SELECT @@innodb_buffer_pool_instances;" 2>/dev/null)
+
 			[[ ! "$c" =~ ^[0-9]+$ ]] && c=0
 			[[ ! "$d" =~ ^[0-9]+$ ]] && d=0
+			[[ ! "$chunk" =~ ^[0-9]+$ || "$chunk" -le 0 ]] && chunk=$chunk_bytes
+			[[ ! "$instances" =~ ^[0-9]+$ || "$instances" -lt 1 ]] && instances=1
+
+			step=$(( (chunk * instances + 1048575) / 1048576 ))
+			[[ "$step" -lt 1 ]] && step=$chunk_mb
+
 			[[ "${ISP_KIND[$cname]:-}" == "docker" ]] && isp="$cname"
 			if [[ "$d" -eq 0 && "$c" -le $(( chunk_bytes * 2 )) ]]; then
 				printf "${YC}skip${NC} docker %s [%s]: empty (data=0MB, current=%dMB)\n" "$image" "$cname" "$(( c / 1024 / 1024 ))"
 				continue
 			fi
+
 			INST_KIND+=("docker"); INST_ID+=("$cid"); INST_NAME+=("$image [$cname]")
 			INST_ISP+=("$isp"); INST_CUR+=("$c"); INST_DATA+=("$d"); INST_SRC+=("information_schema")
+			INST_STEP+=("$step")
 		done < <(docker ps --format '{{.ID}} {{.Names}} {{.Image}}')
 	fi
 
@@ -2234,19 +2248,30 @@ tweak_innodb_buffer_pool_func() {
 	local local_ok=0
 	if command -v mysql &>/dev/null && mysql -e "SELECT 1;" &>/dev/null; then
 		local_ok=1
-		local c d isp="" nm
+		local c d isp="" nm chunk instances step
 		c=$(mysql -N -e "SELECT @@innodb_buffer_pool_size;" 2>/dev/null)
 		d=$(mysql -N -e "SELECT COALESCE(SUM(data_length + index_length),0) FROM information_schema.TABLES WHERE engine='InnoDB' AND table_schema NOT IN ('information_schema','performance_schema','mysql','sys');" 2>/dev/null)
+		chunk=$(mysql -N -e "SELECT @@innodb_buffer_pool_chunk_size;" 2>/dev/null)
+		instances=$(mysql -N -e "SELECT @@innodb_buffer_pool_instances;" 2>/dev/null)
+
 		[[ ! "$c" =~ ^[0-9]+$ ]] && c=0
 		[[ ! "$d" =~ ^[0-9]+$ ]] && d=0
+		[[ ! "$chunk" =~ ^[0-9]+$ || "$chunk" -le 0 ]] && chunk=$chunk_bytes
+		[[ ! "$instances" =~ ^[0-9]+$ || "$instances" -lt 1 ]] && instances=1
+
+		step=$(( (chunk * instances + 1048575) / 1048576 ))
+		[[ "$step" -lt 1 ]] && step=$chunk_mb
+
 		for nm in "${!ISP_KIND[@]}"; do
 			[[ "${ISP_KIND[$nm]}" == "native" ]] && isp="$nm" && break
 		done
+
 		if [[ "$d" -eq 0 && "$c" -le $(( chunk_bytes * 2 )) ]]; then
 			printf "${YC}skip${NC} local MySQL: empty (data=0MB, current=%dMB)\n" "$(( c / 1024 / 1024 ))"
 		else
 			INST_KIND+=("local"); INST_ID+=(""); INST_NAME+=("local MySQL")
 			INST_ISP+=("$isp"); INST_CUR+=("$c"); INST_DATA+=("$d"); INST_SRC+=("information_schema")
+			INST_STEP+=("$step")
 		fi
 	fi
 
@@ -2260,6 +2285,7 @@ tweak_innodb_buffer_pool_func() {
 			done
 			INST_KIND+=("local"); INST_ID+=(""); INST_NAME+=("local MySQL (no DB access)")
 			INST_ISP+=("$isp"); INST_CUR+=("0"); INST_DATA+=("$du_data"); INST_SRC+=("du on .ibd+ibdata1")
+			INST_STEP+=("$chunk_mb")
 		fi
 	fi
 
@@ -2268,20 +2294,26 @@ tweak_innodb_buffer_pool_func() {
 		return 0
 	fi
 
-	# --- pass 1: want (1.2×data, capped at 70% RAM) ---
+	# --- pass 1: want (1.2×data, capped at 70% RAM, aligned to MySQL step) ---
 	local -a WANT_MB=() TARGET_MB=() INST_SKIP=()
 	local total_want=0 total_current_mb=0
+
 	for i in "${!INST_KIND[@]}"; do
 		local data_mb=$(( INST_DATA[$i] / 1024 / 1024 ))
 		local cur_mb=$(( INST_CUR[$i] / 1024 / 1024 ))
-		local want
-		if [[ $(( data_mb * 120 / 100 )) -lt $max_allowed_mb ]]; then
-			want=$(( data_mb * 120 / 100 ))
-		else
-			want=$max_allowed_mb
+		local step=${INST_STEP[$i]}
+		local want=$(( data_mb * 120 / 100 ))
+		local max_aligned=$(( max_allowed_mb / step * step ))
+
+		[[ $want -gt $max_allowed_mb ]] && want=$max_allowed_mb
+		(( want = (want + step - 1) / step * step ))
+		(( want > max_aligned )) && want=$max_aligned
+
+		if [[ $want -lt $step ]]; then
+			printf "${RC}cannot fit MySQL buffer pool step %d MB in budget %d MB${NC}\n" "$step" "$max_allowed_mb"
+			return 1
 		fi
-		want=$(( (want / chunk_mb) * chunk_mb ))
-		[[ $want -lt $chunk_mb ]] && want=$chunk_mb
+
 		WANT_MB+=("$want")
 		total_want=$(( total_want + want ))
 		total_current_mb=$(( total_current_mb + cur_mb ))
@@ -2293,7 +2325,7 @@ tweak_innodb_buffer_pool_func() {
 			TARGET_MB+=("${WANT_MB[$i]}")
 		done
 	else
-		# equal split (water-filling, capped at want)
+		# Equal split (water-filling, aligned to each instance step)
 		local -a alloc=()
 		local -a active=()
 		for i in "${!INST_KIND[@]}"; do active+=("$i"); done
@@ -2302,17 +2334,14 @@ tweak_innodb_buffer_pool_func() {
 
 		while [[ $active_count -gt 0 ]]; do
 			local share=$(( remaining_budget / active_count ))
-			share=$(( (share / chunk_mb) * chunk_mb ))
-			if [[ $share -lt $chunk_mb ]]; then
-				printf "${RC}cannot fit %d instances in %d MB budget (min %d MB each)${NC}\n" \
-					"$active_count" "$remaining_budget" "$chunk_mb"
-				for idx in "${active[@]}"; do alloc[$idx]=$chunk_mb; done
-				break
-			fi
 			local -a new_active=()
 			local capped_any=0
+
 			for idx in "${active[@]}"; do
-				if [[ ${WANT_MB[$idx]} -le $share ]]; then
+				local step=${INST_STEP[$idx]}
+				local candidate=$(( share / step * step ))
+
+				if [[ ${WANT_MB[$idx]} -le $candidate ]]; then
 					alloc[$idx]=${WANT_MB[$idx]}
 					remaining_budget=$(( remaining_budget - ${WANT_MB[$idx]} ))
 					capped_any=1
@@ -2320,10 +2349,24 @@ tweak_innodb_buffer_pool_func() {
 					new_active+=("$idx")
 				fi
 			done
+
 			if [[ $capped_any -eq 0 ]]; then
-				for idx in "${active[@]}"; do alloc[$idx]=$share; done
+				local allocated=0
+				for idx in "${active[@]}"; do
+					local step=${INST_STEP[$idx]}
+					local candidate=$(( share / step * step ))
+					[[ $candidate -lt $step ]] && candidate=$step
+					alloc[$idx]=$candidate
+					allocated=$(( allocated + candidate ))
+				done
+
+				if [[ $allocated -gt $remaining_budget ]]; then
+					printf "${RC}cannot fit minimum MySQL buffer pool steps in %d MB budget (need %d MB)${NC}\n" "$remaining_budget" "$allocated"
+					return 1
+				fi
 				break
 			fi
+
 			active=("${new_active[@]}")
 			active_count=${#active[@]}
 		done
@@ -2357,7 +2400,7 @@ tweak_innodb_buffer_pool_func() {
 		printf "\n${GC}[%d/%d]${NC} %s\n" "$(( i + 1 ))" "${#INST_KIND[@]}" "${INST_NAME[$i]}"
 		[[ -n "${INST_ISP[$i]}" ]] && printf "    ISP Manager: ${GC}%s${NC}\n" "${INST_ISP[$i]}"
 		printf "    data (${INST_SRC[$i]}): ${GC}%s MB${NC}\n" "$data_mb"
-		printf "    current: ${GC}%s${NC}  ->  target: ${GC}%s MB${NC}\n" "$cur_disp" "${TARGET_MB[$i]}"
+		printf "    current: ${GC}%s${NC}  ->  target: ${GC}%s MB${NC} (step: %s MB)\n" "$cur_disp" "${TARGET_MB[$i]}" "${INST_STEP[$i]}"
 
 		if [[ "${TARGET_MB[$i]}" -ne "${WANT_MB[$i]}" ]]; then
 			printf "    (want: ${YC}%s MB${NC}, equal-split budget)\n" "${WANT_MB[$i]}"
@@ -2406,7 +2449,7 @@ tweak_innodb_buffer_pool_func() {
 		if [[ -n "$isp" ]]; then
 			printf "Applying via ISP Manager (%s)" "$isp"
 			if $MGR_CTL db.server.settings.edit plid="$isp" elid=innodb-buffer-pool-size \
-   				name=innodb-buffer-pool-size value="$((tmb * 1024 * 1024))" int_value="$((tmb * 1024 * 1024))" sok=ok >/dev/null 2>&1; then
+				name=innodb-buffer-pool-size value="$((tmb * 1024 * 1024))" int_value="$((tmb * 1024 * 1024))" sok=ok >/dev/null 2>&1; then
 				applied=1
 				printf " - ${GC}DONE${NC}\n"
 			else
