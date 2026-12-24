@@ -17,7 +17,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.1.36"
-tweaker_current_version="0.26.1"
+tweaker_current_version="0.26.2"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -2300,7 +2300,7 @@ tweak_innodb_buffer_pool_func() {
 		local data_mb=$(( INST_DATA[$i] / 1024 / 1024 ))
 		local cur_mb=$(( INST_CUR[$i] / 1024 / 1024 ))
 		local step=${INST_STEP[$i]}
-		local want=$(( data_mb * 120 / 100 ))
+		local want=$(( data_mb > 0 ? (data_mb * 120 / 100) : step ))
 		local max_aligned=$(( max_allowed_mb / step * step ))
 
 		[[ $want -gt $max_allowed_mb ]] && want=$max_allowed_mb
