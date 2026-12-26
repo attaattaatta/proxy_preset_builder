@@ -17,7 +17,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.1.36"
-tweaker_current_version="0.26.2"
+tweaker_current_version="0.28.0"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -1041,6 +1041,28 @@ if [[ $DEDICATED == "yes" ]]; then
 		return 1
 	fi
 
+	# disabling NVMe APST
+	GRUB_CHANGED="no"
+
+	if ! grep -q "^${GRUB_FILE_OPTION}=.*nvme_core.default_ps_max_latency_us=0" "${GRUB_FILE}"; then
+		sed -i "/^${GRUB_FILE_OPTION}/ {s/nvme_core.default_ps_max_latency_us=[^\" ]*/nvme_core.default_ps_max_latency_us=0/; t; s/\"$/ nvme_core.default_ps_max_latency_us=0\"/}" "${GRUB_FILE}" || { printf "\n${RC}Error modifying NVMe APST in ${GRUB_FILE}${NC}\n"; return 1; }
+		GRUB_CHANGED="yes"
+	fi
+
+	if [[ -f "${KERNEL_CMD_FILE}" ]] && ! grep -q "nvme_core.default_ps_max_latency_us=0" "${KERNEL_CMD_FILE}"; then
+		sed -i "s/nvme_core.default_ps_max_latency_us=[^ ]*/nvme_core.default_ps_max_latency_us=0/; t; s/$/ nvme_core.default_ps_max_latency_us=0/" "${KERNEL_CMD_FILE}" || { printf "\n${RC}Error modifying NVMe APST in ${KERNEL_CMD_FILE}${NC}\n"; return 1; }
+		GRUB_CHANGED="yes"
+	fi
+
+	if [[ "${GRUB_CHANGED}" == "yes" ]]; then
+		if update_grub; then
+			printf "\n${GC}Success.${NC} NVMe APST will be disabled after ${YC}reboot${NC}\n"
+		else
+			printf "\n${RC}Error${NC} updating GRUB. Check manually ( run bash -xv ).\n"
+			return 1
+		fi
+	fi
+
 	# for Intel CPUs
 	if grep -q "GenuineIntel" /proc/cpuinfo > /dev/null 2>&1; then
 
@@ -1178,6 +1200,48 @@ if [[ $DEDICATED == "yes" ]]; then
 		fi
 	else
 		printf "\n${YC}Warning:${NC} not intel nor AMD CPU. Skipped.\n"
+	fi
+
+	# Detect ADATA XPG GAMMIX S70 BLADE NVMe NO_FUA quirk
+	local TARGET_VENDOR="0x1cc1"
+	local TARGET_DEVICE="0x5370"
+	local TARGET_MODEL="ADATA XPG GAMMIX S70 BLADE"
+	local FOUND=0
+	local APPLIED=0
+	local REQUIRED=0
+	local UNKNOWN=0
+	local ctrl pci vendor device
+
+	for ctrl in /sys/class/nvme/nvme*; do
+		[[ -r "${ctrl}/model" ]] || continue
+
+		pci=$(readlink -f "${ctrl}/device")
+
+		while [[ "${pci}" != "/" && ! -r "${pci}/vendor" ]]; do
+			pci="${pci%/*}"
+		done
+
+		[[ -r "${pci}/vendor" && -r "${pci}/device" ]] || continue
+
+		vendor=$(<"${pci}/vendor")
+		device=$(<"${pci}/device")
+
+		[[ "${vendor}" == "${TARGET_VENDOR}" && "${device}" == "${TARGET_DEVICE}" ]] || continue
+
+		FOUND=$((FOUND + 1))
+
+		if [[ ! -r "${ctrl}/quirks" ]]; then
+			UNKNOWN=$((UNKNOWN + 1))
+		elif grep -Fxq "no_fua" "${ctrl}/quirks"; then
+			APPLIED=$((APPLIED + 1))
+		else
+			REQUIRED=$((REQUIRED + 1))
+		fi
+	done
+
+	if (( REQUIRED > 0 )); then
+		printf "\n${RC}${TARGET_MODEL} NO_FUA PATCH_REQUIRED${NC}\n"
+		printf "${YC}Recommendation:${NC} Update Linux kernel to a version containing the NVMe NO_FUA quirk or backport commit f4ae106.\n"
 	fi
 fi
 }
