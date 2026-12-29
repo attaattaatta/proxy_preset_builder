@@ -1,6 +1,12 @@
 #!/bin/bash
+
+# Enable debug mode with -d option
+if [[ "${1:-}" == "-d" ]]; then
+	set -xv
+	shift
+fi
 # enable debug
-# set -x -v
+#set -x -v
 #set -e -o verbose
 #pipefail | verbose
 
@@ -16,7 +22,7 @@ YC="\033[1;33m"
 printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) _   _(_) | __| | ___ _ __ \n  | |_) | |_) |  _ \\| | | | | |/ _\\ |/ _ \\ '__|\n  |  __/|  __/| |_) | |_| | | | (_| |  __/ |   \n  |_|   |_|   |____/ \\__,_|_|_|\\__,_|\\___|_|   \n" | while IFS= read -r line; do printf "%s\n" "$line"; sleep 0.1; done
 
 # script version
-self_current_version="1.1.36"
+self_current_version="1.2.0"
 tweaker_current_version="0.28.0"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
@@ -173,6 +179,7 @@ fi
 show_help_func() {
 
 	printf "\n\n${YC}Usage help:${NC}\n"
+	printf "\nDebug mode: ${BASH_SOURCE[0]} -d <action>\n"
 	printf "\n${GC}Tweak${NC} this box: ${BASH_SOURCE[0]} tweak\n"
 	printf "\nExample for ${GC}1 preset:${NC} ${BASH_SOURCE[0]} add wordpress_fpm OR ${BASH_SOURCE[0]} add 127.0.0.1:8088\n"
 	printf "Example for ${GC}4 presets:${NC} ${BASH_SOURCE[0]} add wordpress_fpm 127.0.0.1:8000 1.1.1.1 /path/to/unix/socket\n"
@@ -3122,7 +3129,7 @@ if nginx_exists_check_func; then
 	local NGINX_BAD_ROBOT_FILE_URL="https://gitlab.hoztnode.net/admins/scripts/-/raw/master/tweaker_files/bad_robot.conf"
 	local NGINX_BAD_ROBOT_MAP_FILE_LOCAL=""
 	local NGINX_BAD_ROBOT_FILE_LOCAL=""
-	local NGINX_HTTP_UA_FILE=$(grep -RliE '\s*if\s*\(\s*\$(http_user_agent|is_bad_robot)' /etc/nginx/* 2>/dev/null || printf "${LRV}not found${NCV}")
+	local NGINX_HTTP_UA_FILE=$(grep -RliE '\s*if\s*\(\s*\$(http_user_agent|is_bad_robot)' /etc/nginx/* 2>/dev/null || printf "${RC}not found${NC}")
 	
 	# bad_robot.conf file path depending the environment
 	# if ISP Manager
@@ -3156,7 +3163,7 @@ if nginx_exists_check_func; then
 	
 			# checking nginx configuration sanity
 			if ! nginx_conf_sanity_check_fast; then
-				printf "\nNginx config test ${LRV}failed${NCV}. Aborting"
+				printf "\nNginx config test ${RC}failed${NC}. Aborting"
 				return 1
 			fi
 
@@ -3178,25 +3185,25 @@ if nginx_exists_check_func; then
 				elif [[ $BITRIX == "VANILLA" ]]; then
 					local bitrix_nginx_general_conf="/etc/nginx/conf.d/bitrix_general.conf"
 				else
-					printf "\n${LRV}Error.${NCV} Unknown bitrix environment. Link - ${NGINX_BAD_ROBOT_FILE_URL}\n"
+					printf "\n${RC}Error.${NC} Unknown bitrix environment. Link - ${NGINX_BAD_ROBOT_FILE_URL}\n"
 					return 1
 				fi
 	
 				if [[ ! -z $bitrix_nginx_general_conf ]]  && ! grep -q "bad_robot.conf" $bitrix_nginx_general_conf > /dev/null 2>&1; then
 						sed -i "1s@^@# bad robots block added $(date '+%d-%b-%Y-%H-%M-%Z') \ninclude ${NGINX_BAD_ROBOT_FILE_LOCAL};\n@" $bitrix_nginx_general_conf
 				else
-					printf "\n${LRV}Error.${NCV} bitrix_nginx_general_conf is not set or include already exists ( check grep -in \"bad_robot.conf\" $bitrix_nginx_general_conf ). Include failed.\n"
+					printf "\n${RC}Error.${NC} bitrix_nginx_general_conf is not set or include already exists ( check grep -in \"bad_robot.conf\" $bitrix_nginx_general_conf ). Include failed.\n"
 					return 1
 				fi
 
 			# if default install
 			elif 2>&1 nginx -T | grep -iq "include /etc/nginx/conf.d/\*.conf;" > /dev/null 2>&1 && ! 2>&1 nginx -T | grep -iqE 'if\s*\(\s*\$(http_user_agent|is_bad_robot)' > /dev/null 2>&1; then
 				local NGINX_BAD_ROBOT_MAP_FILE_LOCAL="/etc/nginx/conf.d/bad_robot_map.conf"
-				printf "\n${YCV}Cannot detect this nginx environment${NCV}\n"
-				printf "\nBad bot map file will be placed in - ${GCV}${NGINX_BAD_ROBOT_MAP_FILE_LOCAL}${NCV}\n"
-				printf "\nDownload ${GCV}${NGINX_BAD_ROBOT_FILE_URL}${NCV} to all servers includes yourself\n"
+				printf "\n${YCV}Cannot detect this nginx environment${NC}\n"
+				printf "\nBad bot map file will be placed in - ${GC}${NGINX_BAD_ROBOT_MAP_FILE_LOCAL}${NC}\n"
+				printf "\nDownload ${GC}${NGINX_BAD_ROBOT_FILE_URL}${NC} to all servers includes yourself\n"
 			else
-				printf "\n${LRV}Error.${NCV}\nUnknown environment.\nDon't know where to place the include.\nLinks:\n ${NGINX_BAD_ROBOT_FILE_URL}\n ${NGINX_BAD_ROBOT_MAP_FILE_URL}\n"
+				printf "\n${RC}Error.${NC}\nUnknown environment.\nDon't know where to place the include.\nLinks:\n ${NGINX_BAD_ROBOT_FILE_URL}\n ${NGINX_BAD_ROBOT_MAP_FILE_URL}\n"
 				return 1
 			fi
 
@@ -3217,19 +3224,19 @@ if nginx_exists_check_func; then
 			# checking bad_robot files exist in nginx config
 			printf "\nChecking bad robot files exists in nginx config"
 			if 2>&1 nginx -T | grep -iE '\s*if\s*\(\s*\$is_bad_robot' > /dev/null 2>&1; then
-				printf " - ${GCV}OK${NCV}"
+				printf " - ${GC}OK${NC}"
 			else
-				printf " - ${LRV}FAIL${NCV}"
+				printf " - ${RC}FAIL${NC}"
 			fi
 	
 			# checking nginx configuration sanity again
 			if ! nginx_conf_sanity_check_fast; then
-				printf "\nNginx config test ${LRV}failed${NCV}. Aborting"
+				printf "\nNginx config test ${RC}failed${NC}. Aborting"
 				return 1
 			fi
 		else
 			# user chose not to install bad_robot.conf in nginx 
-			printf "\n${YCV}Nignx's bad_robot_map.conf and bad_robot.conf include was skipped.${NCV} \n"
+			printf "\n${YCV}Nignx's bad_robot_map.conf and bad_robot.conf include was skipped.${NC} \n"
 		fi
 	
 	# updating bad_robot_map.conf and bad_robot.conf
@@ -3242,7 +3249,7 @@ if nginx_exists_check_func; then
 		local local_bad_robot_map_file_size_bytes=$(stat --printf="%s" ${NGINX_BAD_ROBOT_MAP_FILE_LOCAL} 2>/dev/null || echo 0)
 	
 		if [[ ${remote_bad_robot_map_file_size_bytes} -gt 30 ]] && [[ ${remote_bad_robot_map_file_size_bytes} -ne ${local_bad_robot_map_file_size_bytes} ]]; then
-			printf "\n${YCV}Updating${NCV} existing ${NGINX_BAD_ROBOT_MAP_FILE_LOCAL} to the latest version "
+			printf "\n${YCV}Updating${NC} existing ${NGINX_BAD_ROBOT_MAP_FILE_LOCAL} to the latest version "
 			# downloading nginx bad_robot_map.conf and bad_robot.conf file
 			if ! download_file_func "$NGINX_BAD_ROBOT_MAP_FILE_URL" "$NGINX_BAD_ROBOT_MAP_FILE_LOCAL"; then
 				return 1
@@ -3253,16 +3260,16 @@ if nginx_exists_check_func; then
 				else
 					# checking nginx configuration sanity
 					if ! nginx_conf_sanity_check_fast; then
-						printf "\nNginx config test ${LRV}failed${NCV}. Aborting"
+						printf "\nNginx config test ${RC}failed${NC}. Aborting"
 						return 1
 					fi
 				fi
 			fi
 		else
-			printf "\nAdding nginx bad robot block was ${GCV}already done${NCV} in file ${NGINX_HTTP_UA_FILE}\n"
+			printf "\nAdding nginx bad robot block was ${GC}already done${NC} in file ${NGINX_HTTP_UA_FILE}\n"
 		fi
 	else
-		printf "\nAdding nginx bad robot block was ${GCV}already done${NCV} in file ${NGINX_HTTP_UA_FILE}\n" 
+		printf "\nAdding nginx bad robot block was ${GC}already done${NC} in file ${NGINX_HTTP_UA_FILE}\n" 
 	fi
 else
 	return 1
