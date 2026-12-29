@@ -23,7 +23,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.2.0"
-tweaker_current_version="0.28.1"
+tweaker_current_version="0.29.0"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -3125,6 +3125,31 @@ tweak_add_nginx_bad_robot_conf_func() {
 	# check nginx exists
 	if nginx_exists_check_func; then
 
+		# remove legacy bad_bot.conf 
+		local LEGACY_BAD_BOT_CONF="/etc/nginx/vhosts-includes/bad_bot.conf"
+		local LEGACY_BAD_BOT_BACKUP
+	
+		if [[ -f "$LEGACY_BAD_BOT_CONF" ]] && grep -qF '(360Spider|80legs.com' "$LEGACY_BAD_BOT_CONF"; then
+			LEGACY_BAD_BOT_BACKUP=$(mktemp) || return 1
+			\cp -a "$LEGACY_BAD_BOT_CONF" "$LEGACY_BAD_BOT_BACKUP" || {
+				\rm -f "$LEGACY_BAD_BOT_BACKUP"
+				return 1
+			}
+	
+			\rm -f "$LEGACY_BAD_BOT_CONF" || {
+				\rm -f "$LEGACY_BAD_BOT_BACKUP"
+				return 1
+			}
+	
+			if ! nginx -t; then
+				printf "\n${RC}ERROR${NC} - nginx configuration check failed, restoring $LEGACY_BAD_BOT_CONF\n"
+				\cp -a "$LEGACY_BAD_BOT_BACKUP" "$LEGACY_BAD_BOT_CONF"
+				\rm -f "$LEGACY_BAD_BOT_BACKUP"
+			fi
+	
+			\rm -f "$LEGACY_BAD_BOT_BACKUP"
+		fi
+
 		local NGINX_BAD_ROBOT_MAP_FILE_URL="https://gitlab.hoztnode.net/admins/scripts/-/raw/master/tweaker_files/bad_robot_map.conf"
 		local NGINX_BAD_ROBOT_FILE_URL="https://gitlab.hoztnode.net/admins/scripts/-/raw/master/tweaker_files/bad_robot.conf"
 		local NGINX_BAD_ROBOT_MAP_FILE_LOCAL=""
@@ -3200,7 +3225,7 @@ tweak_add_nginx_bad_robot_conf_func() {
 				# if default install
 				elif 2>&1 nginx -T | grep -iq "include /etc/nginx/conf.d/\*.conf;" > /dev/null 2>&1 && ! 2>&1 nginx -T | grep -iqE 'if\s*\(\s*\$(http_user_agent|is_bad_robot)' > /dev/null 2>&1; then
 					local NGINX_BAD_ROBOT_MAP_FILE_LOCAL="/etc/nginx/conf.d/bad_robot_map.conf"
-					printf "\n${YCV}Cannot detect this nginx environment${NC}\n"
+					printf "\n${YC}Cannot detect this nginx environment${NC}\n"
 					printf "\nBad bot map file will be placed in - ${GC}${NGINX_BAD_ROBOT_MAP_FILE_LOCAL}${NC}\n"
 					printf "\nDownload ${GC}${NGINX_BAD_ROBOT_FILE_URL}${NC} to all servers includes yourself\n"
 				else
@@ -3236,7 +3261,7 @@ tweak_add_nginx_bad_robot_conf_func() {
 				fi
 			else
 				# user chose not to install bad_robot.conf in nginx
-				printf "\n${YCV}Nignx's bad_robot_map.conf and bad_robot.conf include was skipped.${NC} \n"
+				printf "\n${YC}Nignx's bad_robot_map.conf and bad_robot.conf include was skipped.${NC} \n"
 			fi
 
 		# updating bad_robot_map.conf and bad_robot.conf
@@ -3260,7 +3285,7 @@ tweak_add_nginx_bad_robot_conf_func() {
 				local_bad_robot_map_file_size_bytes=$(stat --printf="%s" "${bad_robot_map_file_local}" 2>/dev/null || echo 0)
 
 				if [[ ${remote_bad_robot_map_file_size_bytes} -gt 30 ]] && [[ ${remote_bad_robot_map_file_size_bytes} -ne ${local_bad_robot_map_file_size_bytes} ]]; then
-					printf "\n${YCV}Updating${NC} existing ${bad_robot_map_file_local} to the latest version "
+					printf "\n${YC}Updating${NC} existing ${bad_robot_map_file_local} to the latest version "
 					if ! download_file_func "$NGINX_BAD_ROBOT_MAP_FILE_URL" "$bad_robot_map_file_local"; then
 						return 1
 					fi
@@ -3277,7 +3302,7 @@ tweak_add_nginx_bad_robot_conf_func() {
 				local_bad_robot_file_size_bytes=$(stat --printf="%s" "${bad_robot_file_local}" 2>/dev/null || echo 0)
 
 				if [[ ${remote_bad_robot_file_size_bytes} -gt 30 ]] && [[ ${remote_bad_robot_file_size_bytes} -ne ${local_bad_robot_file_size_bytes} ]]; then
-					printf "\n${YCV}Updating${NC} existing ${bad_robot_file_local} to the latest version "
+					printf "\n${YC}Updating${NC} existing ${bad_robot_file_local} to the latest version "
 					if ! download_file_func "$NGINX_BAD_ROBOT_FILE_URL" "$bad_robot_file_local"; then
 						return 1
 					fi
