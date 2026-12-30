@@ -23,7 +23,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.2.0"
-tweaker_current_version="0.29.1"
+tweaker_current_version="0.29.2"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -1692,17 +1692,7 @@ ispmanager_enable_sites_tweaks_func() {
 					}
 
 					# preserve site IP addresses
-					site_ipaddrs=$(awk '
-						{
-							for (i=1; i<=NF; i++) {
-								if ($i ~ /^site_ipaddrs=/) {
-									sub(/^site_ipaddrs=/, "", $i)
-									print $i
-									exit
-								}
-							}
-						}
-					' <<< "$cfg")
+					site_ipaddrs=$(awk -F'site_ipaddrs=' '{print $2}' <<< "$cfg" | awk '{print $1}' | grep . | tr '\n' ',' | sed 's/,$//')
 
 					# check TLS status
 					secure="no"
