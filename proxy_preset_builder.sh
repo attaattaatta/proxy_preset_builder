@@ -23,7 +23,7 @@ printf "   ____  ____  ____        _ _     _           \n  |  _ \\|  _ \\| __ ) 
 
 # script version
 self_current_version="1.2.0"
-tweaker_current_version="0.29.0"
+tweaker_current_version="0.29.1"
 
 printf "\n   ${YC}v${YC}$self_current_version\n\n${NC}"
 
@@ -79,6 +79,7 @@ MGR_MAIN_CONF_FILE="$MGR_PATH/etc/ispmgr.conf"
 SITES_TWEAKS_NEEDED=""
 SITES_TWEAKS_NEEDED_SITES=()
 NO_MOD_PHP=()
+MGR_API_AVAILABLE=false
 
 # bitrix vars
 ADMIN_SH_BITRIX_FILE_LOCAL="/root/admin.sh"
@@ -198,8 +199,22 @@ show_help_func_noisp() {
 	printf "\n${GC}Recompile nginx${NC} (add/remove modules | update/change SSL): ${BASH_SOURCE[0]} recompile\n"
 }
 
+check_api_mgrctl() {
+	if [[ -f "$MGR_BIN" ]] && timeout 5s $MGR_CTL license.info >/dev/null 2>&1; then
+		MGR_API_AVAILABLE=true
+		return 0
+	else
+		MGR_API_AVAILABLE=false
+		return 1
+	fi
+}
+
 check_mgrctl() {
-	command -v "$MGR_BIN" >/dev/null 2>&1 || { printf "\n${YC}ISP Manager not installed${NC}\n"; show_help_func_noisp; exit 1; }
+	if ! check_api_mgrctl; then
+		printf "\n${YC}ISPmanager is not installed or ISPmanager API is unavailable (check - $MGR_CTL license.info)${NC}\n"
+		show_help_func_noisp
+		exit 1
+	fi
 }
 
 # check OS
@@ -331,7 +346,7 @@ fi
 # check panel version and release name
 isp_panel_check_license_version() {
 
-check_mgrctl
+check_mgrctl || return 1
 [[ -n "$ISP_MGR_LIC_GOOD" ]] && return 0
 
 # minimal ISPmanager version  6.153.0
@@ -1532,126 +1547,223 @@ idn2 "$1"
 
 }
 
-# tweak sites settings need or not function
-ispmanager_enable_sites_tweaks_need_func() {
-for site in $($MGR_CTL webdomain | awk -F'name=' '{print $2}' | awk '{print $1}' | sort); do
-	# converting to idn
-	site=$(puny_converter "${site}")
 
-	# check tweaks needed or not
-	cfg="$($MGR_CTL site.edit elid=${site})"
+# check whether ISPmanager site tweaks are required
+ispmanager_site_tweaks_required_func() {
 
-	if grep -i "site_ddosshield=on" <<< "$cfg" \
-		|| ! grep -i "site_gzip_level=5" <<< "$cfg" \
-		|| ! grep -i "site_expire_times=expire_times_max" <<< "$cfg" \
-		|| grep -i "site_srv_cache=off" <<< "$cfg" \
-		|| grep -i "site_ssi=on" <<< "$cfg" \
-		|| grep -i "site_basedir=on" <<< "$cfg"
-	then
-		# check for dupes in array
-		found=0
-		for s in "${SITES_TWEAKS_NEEDED_SITES[@]}"; do
-			if [[ "$s" == "$site" ]]; then
-				found=1
-				break
-			fi
-		done
+	local cfg="$1"
+	local secure="$2"
+	local -a failed=()
 
-		if (( !found )); then
-			SITES_TWEAKS_NEEDED="YES"
-			SITES_TWEAKS_NEEDED_SITES+=("${site}")
-		fi
+	grep -Eiq '(^|[[:space:]])site_ddosshield=off([[:space:]]|$)' <<< "$cfg" || failed+=(site_ddosshield)
+	grep -Eiq '(^|[[:space:]])site_gzip_level=5([[:space:]]|$)' <<< "$cfg" || failed+=(site_gzip_level)
+	grep -Eiq '(^|[[:space:]])site_expire_times=expire_times_max([[:space:]]|$)' <<< "$cfg" || failed+=(site_expire_times)
+	grep -Eiq '(^|[[:space:]])site_srv_cache=on([[:space:]]|$)' <<< "$cfg" || failed+=(site_srv_cache)
+	grep -Eiq '(^|[[:space:]])site_ssi=off([[:space:]]|$)' <<< "$cfg" || failed+=(site_ssi)
+
+	if grep -Eiq '(^|[[:space:]])site_handler=handler_php([[:space:]]|$)' <<< "$cfg"; then
+		grep -Eiq '(^|[[:space:]])site_basedir=off([[:space:]]|$)' <<< "$cfg" || failed+=(site_basedir)
 	fi
-done
 
-# enable HSTS http header for the site if tls is on
-for site in $($MGR_CTL webdomain | grep "secure=on" | awk -F'name=' '{print $2}' | awk '{print $1}'); do
-	# converting to idn
-	site=$(puny_converter "${site}")
-
-	if $MGR_CTL site.edit elid=${site} | grep "site_hsts=off" > /dev/null 2>&1; then
-		# check for dupes in array
-		found=0
-		for s in "${SITES_TWEAKS_NEEDED_SITES[@]}"; do
-			if [[ "$s" == "$site" ]]; then
-				found=1
-				break
-			fi
-		done
-
-		if (( !found )); then
-			SITES_TWEAKS_NEEDED="YES"
-			SITES_TWEAKS_NEEDED_SITES+=("${site}")
-		fi
+	if [[ "$secure" == "yes" ]]; then
+		grep -Eiq '(^|[[:space:]])site_hsts=on([[:space:]]|$)' <<< "$cfg" || failed+=(site_hsts)
 	fi
-done
 
-} > /dev/null 2>&1
+	SITES_TWEAKS_FAILED_SETTINGS=("${failed[@]}")
 
+	(( ${#failed[@]} > 0 ))
+}
+
+# detect ISPmanager sites requiring tweaks
+ispmanager_detect_sites_tweaks_func() {
+
+	local webdomains
+	local line
+	local site
+	local cfg
+	local secure
+
+	# reset previous results
+	SITES_TWEAKS_NEEDED="NO"
+	SITES_TWEAKS_NEEDED_SITES=()
+
+	# get all sites
+	webdomains=$($MGR_CTL webdomain) || {
+		printf "\n${RC}Cannot get ISPmanager sites list${NC}\n"
+		return 1
+	}
+
+	while IFS= read -r line; do
+
+		# extract domain name
+		site=$(awk '{for (i=1; i<=NF; i++) if ($i ~ /^name=/) {sub(/^name=/, "", $i); print $i; exit}}' <<< "$line")
+
+		[[ -z "$site" ]] && continue
+
+		# check TLS status
+		secure="no"
+		[[ "$line" =~ (^|[[:space:]])secure=on([[:space:]]|$) ]] && secure="yes"
+
+		# convert domain to IDN
+		site=$(puny_converter "$site") || {
+			printf "\n${RC}Cannot convert domain to IDN${NC}\n"
+			return 1
+		}
+
+		# get current site settings
+		cfg=$($MGR_CTL site.edit "elid=$site") || {
+			printf "\n${RC}Cannot get settings for $site${NC}\n"
+			return 1
+		}
+
+		# check deviations from target settings
+		if ispmanager_site_tweaks_required_func "$cfg" "$secure"; then
+			SITES_TWEAKS_NEEDED="YES"
+			SITES_TWEAKS_NEEDED_SITES+=("$site")
+		fi
+
+	done <<< "$webdomains"
+
+}
+
+# apply ISPmanager sites tweaks
 ispmanager_enable_sites_tweaks_func() {
 
-if [[ -f $MGR_BIN ]]; then	
+	if [[ -f "$MGR_BIN" ]]; then
 
-	# lic validation
-	if ! isp_panel_check_license_version; then
-		echo
-		printf "\n${RC}Tweaking ISP Manager sites was skipped due to ISP panel check error${NC} \n"
-		return 1;
-	fi
-	
-	# enable http/2
-	if $MGR_CTL websettings | grep "http2=off" > /dev/null 2>&1; then
-		echo
-		read -p "Enable http/2 for webserver in ISP panel ? [Y/n]" -n 1 -r
-		echo
-		if [[ ! $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]]; then
-			# Enable http/2 isp manager
-			printf "Running"
-			if $MGR_CTL websettings http2=on external_ssl=on external_ssl_port=1501 sok=ok > /dev/null 2>&1; then
-				printf " - ${GC}OK${NC}\n"
-			else
-				printf " - ${RC}FAIL${NC}\n"
-			fi
+		# license validation
+		if ! isp_panel_check_license_version; then
+			printf "\n${RC}Tweaking ISP Manager sites was skipped due to ISP panel check error${NC}\n"
+			return 1
 		fi
-	else
-		printf "\nhttp/2 ${GC}already enabled${NC}\n"
-	fi
-	
-	# tweak sites settings need or not function
-	ispmanager_enable_sites_tweaks_need_func
-	
-	if [[ $SITES_TWEAKS_NEEDED == "YES" ]]; then
-		printf "\n${GC}Tweaking ISP Manager sites include:${NC}\nopen_basedir=off\nsite_ssi=off\nsite_ddosshield=off\nsite_gzip_level=5\nsite_srv_cache=on (client cache)\nsite_expire_times=expire_times_max (client cache)\nhsts=on (if TLS is enabled)\n"
-		echo
-		printf "${GC}"
-		read -p "Apply above tweaks ? [Y/n]" -n 1 -r
-		printf "${NC}"
-	
-		if [[ ! $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]]; then
+
+		# enable HTTP/2
+		if $MGR_CTL websettings | grep -q "http2=off"; then
 			echo
-			for site in "${SITES_TWEAKS_NEEDED_SITES[@]}"; do
-				printf "Processing ${GC}${site}${NC} - "
+			read -p "Enable http/2 for webserver in ISP panel ? [Y/n]" -n 1 -r
+			echo
 
-				# if site ip addrs more than one, ISP Manager will raise error w/o site_ipaddrs param
-				# so getting it
-				site_ipaddrs=$($MGR_CTL site.edit elid=${site} | awk -F'site_ipaddrs=' '{print $2}' | awk '{print $1}' | grep . | tr '\n' ',' | sed 's/,$//')
+			if [[ ! $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]]; then
+				printf "Running"
 
-				$MGR_CTL site.edit elid=${site} site_basedir=off site_ddosshield=off site_ssi=off site_gzip_level=5 site_hsts=on site_srv_cache=on site_expire_times=expire_times_max site_ipaddrs=${site_ipaddrs} sok=ok
-			done
+				if $MGR_CTL websettings http2=on external_ssl=on external_ssl_port=1501 sok=ok > /dev/null 2>&1; then
+					printf " - ${GC}OK${NC}\n"
+				else
+					printf " - ${RC}FAIL${NC}\n"
+				fi
+			fi
 		else
-			printf "\n${YC}Tweaking ISP Manager sites was skipped.${NC} \n"
-			SITES_TWEAKS_NEEDED=""
-			SITES_TWEAKS_NEEDED_SITES=()
+			printf "\nhttp/2 ${GC}already enabled${NC}\n"
 		fi
-	else
-		# sites tweaks not needed
-		printf "\nISP Manager sites tweaks not needed or was ${GC}already done${NC}\n"
+
+		# detect sites requiring tweaks
+		if ! ispmanager_detect_sites_tweaks_func; then
+			return 1
+		fi
+
+		if [[ "$SITES_TWEAKS_NEEDED" == "YES" ]]; then
+
+			printf "\n${GC}Tweaking ISP Manager sites include:${NC}\n"
+			printf "open_basedir=off\n"
+			printf "site_ssi=off\n"
+			printf "site_ddosshield=off\n"
+			printf "site_gzip_level=5\n"
+			printf "site_srv_cache=on (client cache)\n"
+			printf "site_expire_times=expire_times_max (client cache)\n"
+			printf "hsts=on (if TLS is enabled)\n"
+
+			echo
+			printf "${GC}"
+			read -p "Apply above tweaks ? [Y/n]" -n 1 -r
+			printf "${NC}"
+
+			if [[ ! $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]]; then
+
+				echo
+
+				for site in "${SITES_TWEAKS_NEEDED_SITES[@]}"; do
+
+					printf "Processing ${GC}${site}${NC} - "
+
+					# get current settings
+					cfg=$($MGR_CTL site.edit "elid=$site") || {
+						printf "${RC}FAIL${NC} (cannot get site settings)\n"
+						continue
+					}
+
+					# preserve site IP addresses
+					site_ipaddrs=$(awk '
+						{
+							for (i=1; i<=NF; i++) {
+								if ($i ~ /^site_ipaddrs=/) {
+									sub(/^site_ipaddrs=/, "", $i)
+									print $i
+									exit
+								}
+							}
+						}
+					' <<< "$cfg")
+
+					# check TLS status
+					secure="no"
+					$MGR_CTL webdomain | grep -E "name=${site}([[:space:]]|$)" | grep -qE '(^|[[:space:]])secure=on([[:space:]]|$)' && secure="yes"
+
+					# prepare settings
+					local -a edit_args=(
+						site_basedir=off
+						site_ddosshield=off
+						site_ssi=off
+						site_gzip_level=5
+						site_srv_cache=on
+						site_expire_times=expire_times_max
+					)
+
+					# enable HSTS only for TLS sites
+					if [[ "$secure" == "yes" ]]; then
+						edit_args+=(site_hsts=on)
+					fi
+
+					# preserve IP addresses
+					if [[ -n "$site_ipaddrs" ]]; then
+						edit_args+=("site_ipaddrs=$site_ipaddrs")
+					fi
+
+					edit_args+=(sok=ok)
+
+					# apply settings
+					if ! $MGR_CTL site.edit "elid=$site" "${edit_args[@]}" > /dev/null 2>&1; then
+						printf "${RC}FAIL${NC} (cannot apply settings)\n"
+						continue
+					fi
+
+					# verify applied settings
+					cfg=$($MGR_CTL site.edit "elid=$site") || {
+						printf "${RC}FAIL${NC} (cannot verify settings)\n"
+						continue
+					}
+
+					if ispmanager_site_tweaks_required_func "$cfg" "$secure"; then
+						printf "${RC}FAIL${NC} (settings verification failed: %s)\n" "${SITES_TWEAKS_FAILED_SETTINGS[*]}"
+					else
+						printf "${GC}OK${NC}\n"
+					fi
+
+				done
+
+			else
+				printf "\n${YC}Tweaking ISP Manager sites was skipped.${NC}\n"
+			fi
+
+		else
+			printf "\nISP Manager sites tweaks not needed or was ${GC}already done${NC}\n"
+		fi
+
+		# reset results
+		SITES_TWEAKS_NEEDED=""
+		SITES_TWEAKS_NEEDED_SITES=()
+
+		echo
 	fi
-	
-	SITES_TWEAKS_NEEDED=""
-	SITES_TWEAKS_NEEDED_SITES=()
-	echo
-fi
 }
 
 # installing ispmanager-pkg-php
@@ -1694,7 +1806,7 @@ isp_no_mod_php_check() {
 
 ispmanager_switch_cgi_mod_func() {
 
-if [[ -f $MGR_BIN ]]; then
+if [[ -f "$MGR_BIN" ]]; then
 
 	# lic validation
 	if ! isp_panel_check_license_version; then
@@ -1790,7 +1902,7 @@ fi
 # Install opendkim and php features in ISP panel
 ispmanager_enable_features_func() {
 
-if [[ -f $MGR_BIN ]]; then
+if [[ -f "$MGR_BIN" ]]; then
 
 	# lic validation
 	if ! isp_panel_check_license_version; then
@@ -1936,16 +2048,17 @@ if [[ -f $MGR_BIN ]]; then
 fi
 }
 
+
 # tweaking all installed php versions and mysql through ISP Manager panel API
 ispmanager_tweak_php_and_mysql_settings_func() {
 
-if [[ -f $MGR_BIN ]]; then
+if [[ -f "$MGR_BIN" ]]; then
 
 	# lic validation
 	if ! isp_panel_check_license_version; then
 		echo
 		printf "\n${RC}Tweaking ISP Manager PHP and MySQL was skipped due to ISP panel check error${NC} \n"
-		return 1;
+		return 1
 	fi
 
 	# ISP mysqldump tweak
@@ -1967,51 +2080,289 @@ if [[ -f $MGR_BIN ]]; then
 		fi
 	}
 
+	# check whether the current PHP setting is below the target value
+	isp_php_setting_mismatch() {
+		local cfg="$1"
+		local setting="$2"
+		local target="$3"
+
+		awk -F= -v key="$setting" -v target="$target" '
+			$1 == key {
+				found=1
+				if (($2 + 0) < (target + 0)) {
+					mismatch=1
+				}
+			}
+			END {
+				exit !(found && mismatch)
+			}
+		' <<< "$cfg"
+	}
+
+	# check whether a PHP directive differs from the target value
+	isp_php_directive_mismatch() {
+		local cfg="$1"
+		local setting="$2"
+		local target="$3"
+
+		awk -v key="$setting" -v target="$target" '
+			$1 == "name=" key {
+				found=1
+				count=0
+
+				for (i=1; i<=NF; i++) {
+					if ($i ~ /^(value|apache_value|cgi_value|fpm_value)=/) {
+						value=$i
+						sub(/^[^=]*=/, "", value)
+						count++
+
+						if (value != target) {
+							mismatch=1
+						}
+					}
+				}
+			}
+			END {
+				exit !(found && count == 3 && mismatch)
+			}
+		' <<< "$cfg"
+	}
+
+	# check whether a PHP extension is disabled
+	isp_php_extension_mismatch() {
+		local cfg="$1"
+		local extension="$2"
+
+		awk -v extension="$extension" '
+			$1 == "name=" extension {
+				found=1
+
+				for (i=1; i<=NF; i++) {
+					if ($i == "enabled=off") {
+						disabled=1
+					}
+				}
+			}
+			END {
+				exit !(found && disabled)
+			}
+		' <<< "$cfg"
+	}
+
+	# check whether a PHP extension is enabled
+	isp_php_extension_enabled() {
+		local cfg="$1"
+		local extension="$2"
+
+		awk -v extension="$extension" '
+			$1 == "name=" extension {
+				for (i=1; i<=NF; i++) {
+					if ($i == "enabled=on") {
+						enabled=1
+					}
+				}
+			}
+			END {
+				exit !enabled
+			}
+		' <<< "$cfg"
+	}
+
+	# check whether PHP version needs tweaking
+	isp_php_tweak_required() {
+		local php_version="$1"
+		local settings_cfg
+		local php_cfg
+		local extensions_cfg
+		local max_execution_time
+		local memory_limit
+		local post_max_size
+		local upload_max_filesize
+		local extension
+
+		PHP_TWEAKS_REQUIRED=()
+
+		settings_cfg=$($MGR_CTL phpconf.settings elid="$php_version" 2>/dev/null)
+		php_cfg=$($MGR_CTL phpconf elid="$php_version" 2>/dev/null)
+		extensions_cfg=$($MGR_CTL phpextensions elid="$php_version" 2>/dev/null)
+
+		if [[ "$php_version" == "native" ]]; then
+			max_execution_time=1800
+			memory_limit=2048
+			post_max_size=2048
+			upload_max_filesize=2048
+		else
+			max_execution_time=300
+			memory_limit=1024
+			post_max_size=1024
+			upload_max_filesize=1024
+		fi
+
+		# PHP main settings
+		isp_php_setting_mismatch "$settings_cfg" max_execution_time "$max_execution_time" && PHP_TWEAKS_REQUIRED+=(max_execution_time)
+		isp_php_setting_mismatch "$settings_cfg" memory_limit "$memory_limit" && PHP_TWEAKS_REQUIRED+=(memory_limit)
+		isp_php_setting_mismatch "$settings_cfg" post_max_size "$post_max_size" && PHP_TWEAKS_REQUIRED+=(post_max_size)
+		isp_php_setting_mismatch "$settings_cfg" upload_max_filesize "$upload_max_filesize" && PHP_TWEAKS_REQUIRED+=(upload_max_filesize)
+
+		# PHP directives and extensions
+		if [[ "$php_version" =~ ^isp-php5[0-9]$ ]]; then
+			isp_php_extension_enabled "$extensions_cfg" opcache && PHP_TWEAKS_REQUIRED+=(opcache_disable)
+		else
+			isp_php_directive_mismatch "$php_cfg" opcache.revalidate_freq 0 && PHP_TWEAKS_REQUIRED+=(opcache.revalidate_freq)
+			isp_php_directive_mismatch "$php_cfg" opcache.memory_consumption 300 && PHP_TWEAKS_REQUIRED+=(opcache.memory_consumption)
+			isp_php_directive_mismatch "$php_cfg" opcache.max_accelerated_files 100000 && PHP_TWEAKS_REQUIRED+=(opcache.max_accelerated_files)
+			isp_php_extension_mismatch "$extensions_cfg" opcache && PHP_TWEAKS_REQUIRED+=(opcache_enable)
+		fi
+
+		isp_php_directive_mismatch "$php_cfg" max_input_vars 150000 && PHP_TWEAKS_REQUIRED+=(max_input_vars)
+
+		for extension in bcmath imagick ioncube memcache memcached redis xsl; do
+			isp_php_extension_mismatch "$extensions_cfg" "$extension" && PHP_TWEAKS_REQUIRED+=("$extension")
+		done
+
+		# mysql extension is available only for PHP 5.x
+		if [[ "$php_version" =~ ^isp-php5[0-9]$ ]]; then
+			isp_php_extension_mismatch "$extensions_cfg" mysql && PHP_TWEAKS_REQUIRED+=(mysql)
+		fi
+
+		[[ ${#PHP_TWEAKS_REQUIRED[@]} -gt 0 ]]
+	}
+
+	# check whether a MySQL setting differs from the target value
+	isp_mysql_setting_mismatch() {
+		local cfg="$1"
+		local setting="$2"
+		local target="$3"
+
+		awk -v key="$setting" -v target="$target" '
+			$1 == "name=" key {
+				found=1
+				count=0
+
+				for (i=1; i<=NF; i++) {
+					if ($i ~ /^value=/) {
+						value=$i
+						sub(/^value=/, "", value)
+						count++
+
+						if (tolower(value) != tolower(target)) {
+							mismatch=1
+						}
+					}
+				}
+			}
+			END {
+				exit !(found && count == 1 && mismatch)
+			}
+		' <<< "$cfg"
+	}
+
+	# check whether MySQL version needs tweaking
+	isp_mysql_tweak_required() {
+		local mysql_version="$1"
+		local settings_cfg
+
+		settings_cfg=$($MGR_CTL db.server.settings elid="$mysql_version" 2>/dev/null)
+
+		isp_mysql_setting_mismatch "$settings_cfg" innodb-strict-mode FALSE && return 0
+		isp_mysql_setting_mismatch "$settings_cfg" sql-mode "" && return 0
+		isp_mysql_setting_mismatch "$settings_cfg" innodb-flush-method O_DIRECT && return 0
+		isp_mysql_setting_mismatch "$settings_cfg" innodb-flush-log-at-trx-commit 2 && return 0
+		isp_mysql_setting_mismatch "$settings_cfg" transaction-isolation READ-COMMITTED && return 0
+
+		return 1
+	}
+
 	# tweak ISP PHP
 	isp_php_tweak() {
 
 		if [ -z "$1" ]; then
 			printf "${RC}No PHP version argument was passed to isp_php_tweak function.${NC}\n"
 		else
-			{
-			$MGR_CTL phpconf.settings plid=$1 elid=$1 max_execution_time=300 memory_limit=1024 post_max_size=1024 upload_max_filesize=1024 sok=ok
+			local php_version="$1"
+			local settings_cfg
+			local php_cfg
+			local extensions_cfg
+			local max_execution_time
+			local memory_limit
+			local post_max_size
+			local upload_max_filesize
+			local extension
+			local -a settings_args=()
 
-			# if 5x PHP disable opcache extension, else configuring it
-			if [[ "$1" =~ (5[0-9]) ]]; then
-				$MGR_CTL phpextensions.suspend plid=$1 elid=opcache elname=opcache sok=ok
+			settings_cfg=$($MGR_CTL phpconf.settings elid="$php_version" 2>/dev/null)
+			php_cfg=$($MGR_CTL phpconf elid="$php_version" 2>/dev/null)
+			extensions_cfg=$($MGR_CTL phpextensions elid="$php_version" 2>/dev/null)
+
+			if [[ "$php_version" == "native" ]]; then
+				max_execution_time=1800
+				memory_limit=2048
+				post_max_size=2048
+				upload_max_filesize=2048
 			else
-				$MGR_CTL phpextensions.install plid=$1 elid=opcache elname=opcache sok=ok
-				$MGR_CTL phpextensions.resume plid=$1 elid=opcache elname=opcache sok=ok
-				$MGR_CTL phpconf.edit plid=$1 elid=opcache.revalidate_freq value=0 sok=ok
-				$MGR_CTL phpconf.edit plid=$1 elid=opcache.memory_consumption apache_value=300 cgi_value=300 fpm_value=300 sok=ok
-				$MGR_CTL phpconf.edit plid=$1 elid=opcache.memory_consumption value=300 sok=ok
-				$MGR_CTL phpconf.edit plid=$1 elid=opcache.max_accelerated_files apache_value=100000 cgi_value=100000 fpm_value=100000 sok=ok
-				$MGR_CTL phpconf.edit plid=$1 elid=opcache.max_accelerated_files value=100000 sok=ok
-
+				max_execution_time=300
+				memory_limit=1024
+				post_max_size=1024
+				upload_max_filesize=1024
 			fi
-			
-			$MGR_CTL phpextensions.resume plid=$1 elid=bcmath elname=bcmath sok=ok
-			$MGR_CTL phpextensions.install plid=$1 elid=imagick elname=imagick sok=ok
-			$MGR_CTL phpextensions.resume plid=$1 elid=imagick elname=imagick sok=ok
-			$MGR_CTL phpextensions.install plid=$1 elid=ioncube elname=ioncube sok=ok
-			$MGR_CTL phpextensions.resume plid=$1 elid=ioncube elname=ioncube sok=ok
-			$MGR_CTL phpextensions.install plid=$1 elid=memcache elname=memcache sok=ok 
-			$MGR_CTL phpextensions.resume plid=$1 elid=memcache elname=memcache sok=ok
-			$MGR_CTL phpextensions.install plid=$1 elid=memcached elname=memcached sok=ok
-			$MGR_CTL phpextensions.resume plid=$1 elid=memcached elname=memcached sok=ok
-			$MGR_CTL phpextensions.install plid=$1 elid=redis elname=redis sok=ok
-			$MGR_CTL phpextensions.resume plid=$1 elid=redis elname=redis sok=ok
-			$MGR_CTL phpextensions.install plid=$1 elid=mysql elname=mysql sok=ok
-			$MGR_CTL phpextensions.resume plid=$1 elid=mysql elname=mysql sok=ok
-			$MGR_CTL phpextensions.install plid=$1 elid=xsl elname=xsl sok=ok
-			$MGR_CTL phpextensions.resume plid=$1 elid=xsl elname=xsl sok=ok
-			$MGR_CTL phpconf.edit plid=$1 elid=opcache.revalidate_freq apache_value=0 cgi_value=0 fpm_value=0 sok=ok
 
-			$MGR_CTL phpconf.edit plid=$1 elid=max_input_vars apache_value=150000 cgi_value=150000 fpm_value=150000 sok=ok
-			$MGR_CTL phpconf.edit plid=$1 elid=max_input_vars apache_value=150000 cgi_value=150000 fpm_value=150000 sok=ok
-			$MGR_CTL phpconf.edit plid=$1 elid=max_input_vars value=150000 sok=ok
-			# tweaking native php version for phpmyadmin upload size large dumps
-			$MGR_CTL phpconf.settings plid=native elid=native max_execution_time=1800 memory_limit=2048 post_max_size=2048 upload_max_filesize=2048 sok=ok
+			# prepare only PHP settings that need tweaking
+			isp_php_setting_mismatch "$settings_cfg" max_execution_time "$max_execution_time" && settings_args+=(max_execution_time="$max_execution_time")
+			isp_php_setting_mismatch "$settings_cfg" memory_limit "$memory_limit" && settings_args+=(memory_limit="$memory_limit")
+			isp_php_setting_mismatch "$settings_cfg" post_max_size "$post_max_size" && settings_args+=(post_max_size="$post_max_size")
+			isp_php_setting_mismatch "$settings_cfg" upload_max_filesize "$upload_max_filesize" && settings_args+=(upload_max_filesize="$upload_max_filesize")
+
+			{
+			# apply only existing PHP settings that are below target
+			if [[ ${#settings_args[@]} -gt 0 ]]; then
+				$MGR_CTL phpconf.settings plid="$php_version" elid="$php_version" "${settings_args[@]}" sok=ok
+			fi
+
+			# if 5x PHP disable opcache extension, else configure it
+			if [[ "$php_version" =~ ^isp-php5[0-9]$ ]]; then
+				if isp_php_extension_enabled "$extensions_cfg" opcache; then
+					$MGR_CTL phpextensions.suspend plid="$php_version" elid=opcache elname=opcache sok=ok
+				fi
+			else
+				if isp_php_extension_mismatch "$extensions_cfg" opcache; then
+					$MGR_CTL phpextensions.install plid="$php_version" elid=opcache elname=opcache sok=ok
+					$MGR_CTL phpextensions.resume plid="$php_version" elid=opcache elname=opcache sok=ok
+				fi
+
+				if isp_php_directive_mismatch "$php_cfg" opcache.revalidate_freq 0; then
+					$MGR_CTL phpconf.edit plid="$php_version" elid=opcache.revalidate_freq apache_value=0 cgi_value=0 fpm_value=0 sok=ok
+				fi
+
+				if isp_php_directive_mismatch "$php_cfg" opcache.memory_consumption 300; then
+					$MGR_CTL phpconf.edit plid="$php_version" elid=opcache.memory_consumption apache_value=300 cgi_value=300 fpm_value=300 sok=ok
+					$MGR_CTL phpconf.edit plid="$php_version" elid=opcache.memory_consumption value=300 sok=ok
+				fi
+
+				if isp_php_directive_mismatch "$php_cfg" opcache.max_accelerated_files 100000; then
+					$MGR_CTL phpconf.edit plid="$php_version" elid=opcache.max_accelerated_files apache_value=100000 cgi_value=100000 fpm_value=100000 sok=ok
+					$MGR_CTL phpconf.edit plid="$php_version" elid=opcache.max_accelerated_files value=100000 sok=ok
+				fi
+			fi
+
+			# enable only existing disabled PHP extensions
+			for extension in bcmath imagick ioncube memcache memcached redis xsl; do
+				if isp_php_extension_mismatch "$extensions_cfg" "$extension"; then
+					$MGR_CTL phpextensions.install plid="$php_version" elid="$extension" elname="$extension" sok=ok
+					$MGR_CTL phpextensions.resume plid="$php_version" elid="$extension" elname="$extension" sok=ok
+				fi
+			done
+
+			# mysql extension is available only for PHP 5.x
+			if [[ "$php_version" =~ ^isp-php5[0-9]$ ]] && isp_php_extension_mismatch "$extensions_cfg" mysql; then
+				$MGR_CTL phpextensions.install plid="$php_version" elid=mysql elname=mysql sok=ok
+				$MGR_CTL phpextensions.resume plid="$php_version" elid=mysql elname=mysql sok=ok
+			fi
+
+			# configure max_input_vars only when the directive exists and differs
+			if isp_php_directive_mismatch "$php_cfg" max_input_vars 150000; then
+				$MGR_CTL phpconf.edit plid="$php_version" elid=max_input_vars apache_value=150000 cgi_value=150000 fpm_value=150000 sok=ok
+				$MGR_CTL phpconf.edit plid="$php_version" elid=max_input_vars value=150000 sok=ok
+			fi
 
 			} > /dev/null 2>&1
 		fi
@@ -2023,25 +2374,30 @@ if [[ -f $MGR_BIN ]]; then
 		if [ -z "$1" ]; then
 			printf "${RC}No MySQL version argument was passed to isp_mysql_tweak function.${NC}\n"
 		else
+			local mysql_version="$1"
+			local settings_cfg
+
+			settings_cfg=$($MGR_CTL db.server.settings elid="$mysql_version" 2>/dev/null)
+
 			{
 			# check docker or not
-			if $MGR_CTL db.server | grep "$1" | grep "docker=on" > /dev/null 2>&1; then
+			if $MGR_CTL db.server | grep "$mysql_version" | grep "docker=on" > /dev/null 2>&1; then
 				MYSQL_CHOOSEN_VERSION_DOCKER="in_docker"
 			else
 				MYSQL_CHOOSEN_VERSION_DOCKER="not_in_docker"
 			fi
-			
+
 			#native mysql version disable binlog if no replicas exists
 			if [[ $MYSQL_CHOOSEN_VERSION_DOCKER == "not_in_docker" ]] && { mysql -e "show slave status;" -vv 2>/dev/null | grep -qi "Empty set" || mysql -p"$(awk -F= '/^[[:space:]]*password[[:space:]]*=/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); gsub(/^["\047]|["\047]$/, "", $2); print $2}' /root/.my.cnf)" -e "show slave status;" -vv 2>/dev/null | grep -qi "Empty set"; } && ! grep -RIiE "disable_log_bin|skip-log-bin|skip_log_bin" /etc/my* >/dev/null 2>&1; then
 				# RHEL
 				if [[ $DISTR == "rhel" ]] && [[ -f /etc/my.cnf.d/mysql-server.cnf ]]
 				then
 					{
-				        	printf "\nskip-log-bin\n" >> /etc/my.cnf.d/mysql-server.cnf
+						printf "\nskip-log-bin\n" >> /etc/my.cnf.d/mysql-server.cnf
 						systemctl restart mysql mysqld mariadb > /dev/null 2>&1
 						\rm -f /var/lib/mysql/binlog.* > /dev/null 2>&1
 					} > /dev/null 2>&1
-				
+
 				elif [[ $DISTR == "rhel" ]] && [[ -f /etc/my.cnf.d/mariadb-server.cnf ]]
 				then
 					{
@@ -2049,80 +2405,154 @@ if [[ -f $MGR_BIN ]]; then
 						systemctl restart mysql mysqld mariadb > /dev/null 2>&1
 						\rm -f /var/lib/mysql/binlog.* > /dev/null 2>&1
 					} > /dev/null 2>&1
-				
+
 				# DEBIAN
 				elif [[ $DISTR == "debian" ]] && [[ -f /etc/mysql/mysql.conf.d/mysqld.cnf ]]
 				then
 					{
-				        	printf "\nskip-log-bin\n" >> /etc/mysql/mysql.conf.d/mysqld.cnf
+						printf "\nskip-log-bin\n" >> /etc/mysql/mysql.conf.d/mysqld.cnf
 						systemctl restart mysql mysqld mariadb
-						\rm -f /var/lib/mysql/binlog.* 
+						\rm -f /var/lib/mysql/binlog.*
 					} > /dev/null 2>&1
 				elif [[ $DISTR == "debian" ]] && [[ -f /etc/mysql/mariadb.conf.d/50-server.cnf ]]
 				then
 					{
 						printf "\nskip-log-bin\n" >> /etc/mysql/mariadb.conf.d/50-server.cnf
 						systemctl restart mysql mysqld mariadb
-						\rm -f /var/lib/mysql/binlog.* 
+						\rm -f /var/lib/mysql/binlog.*
 					} > /dev/null 2>&1
-				
+
 				# UNKNOWN
 				elif [[ $DISTR == "unknown" ]]; then
-				        printf "\n${RC}Sorry, cannot detect this OS, add skip-log-bin to cnf file in [mysqld] section by hands${NC}\n"
+					printf "\n${RC}Sorry, cannot detect this OS, add skip-log-bin to cnf file in [mysqld] section by hands${NC}\n"
 				fi
 			fi
-			
-			if [[ $MYSQL_CHOOSEN_VERSION_DOCKER == "in_docker" ]] && docker exec "$1" mysql -e "show slave status;" -vv | grep -i "Empty set" > /dev/null 2>&1 && ! grep -RIiE "disable_log_bin|skip-log-bin|skip_log_bin" /etc/ispmysql/$1/* > /dev/null 2>&1; then
-				printf "\nskip-log-bin\n" >> /etc/ispmysql/$1/custom.cnf
+
+			if [[ $MYSQL_CHOOSEN_VERSION_DOCKER == "in_docker" ]] && docker exec "$mysql_version" mysql -e "show slave status;" -vv | grep -i "Empty set" > /dev/null 2>&1 && ! grep -RIiE "disable_log_bin|skip-log-bin|skip_log_bin" /etc/ispmysql/"$mysql_version"/* > /dev/null 2>&1; then
+				printf "\nskip-log-bin\n" >> /etc/ispmysql/"$mysql_version"/custom.cnf
 			fi
-			
-			$MGR_CTL db.server.settings.edit plid=$1 elid=innodb-strict-mode name=innodb-strict-mode bool_value=FALSE value=FALSE sok=ok
-			$MGR_CTL db.server.settings.edit plid=$1 elid=sql-mode name=sql-mode value='' str_value='' sok=ok
-			$MGR_CTL db.server.settings.edit plid=$1 elid=innodb-flush-method name=innodb-flush-method value=O_DIRECT str_value=O_DIRECT sok=ok
-			$MGR_CTL db.server.settings.edit plid=$1 elid=innodb-flush-log-at-trx-commit name=innodb-flush-log-at-trx-commit value=2 int_value=2 str_value=2 sok=ok
-			$MGR_CTL db.server.settings.edit plid=$1 elid=transaction-isolation name=transaction-isolation value=READ-COMMITTED str_value=READ-COMMITTED sok=ok
+
+			# apply only existing MySQL settings that differ from target
+			isp_mysql_setting_mismatch "$settings_cfg" innodb-strict-mode FALSE && $MGR_CTL db.server.settings.edit plid="$mysql_version" elid=innodb-strict-mode name=innodb-strict-mode bool_value=FALSE value=FALSE sok=ok
+			isp_mysql_setting_mismatch "$settings_cfg" sql-mode "" && $MGR_CTL db.server.settings.edit plid="$mysql_version" elid=sql-mode name=sql-mode value='' str_value='' sok=ok
+			isp_mysql_setting_mismatch "$settings_cfg" innodb-flush-method O_DIRECT && $MGR_CTL db.server.settings.edit plid="$mysql_version" elid=innodb-flush-method name=innodb-flush-method value=O_DIRECT str_value=O_DIRECT sok=ok
+			isp_mysql_setting_mismatch "$settings_cfg" innodb-flush-log-at-trx-commit 2 && $MGR_CTL db.server.settings.edit plid="$mysql_version" elid=innodb-flush-log-at-trx-commit name=innodb-flush-log-at-trx-commit value=2 int_value=2 str_value=2 sok=ok
+			isp_mysql_setting_mismatch "$settings_cfg" transaction-isolation READ-COMMITTED && $MGR_CTL db.server.settings.edit plid="$mysql_version" elid=transaction-isolation name=transaction-isolation value=READ-COMMITTED str_value=READ-COMMITTED sok=ok
 
 			sleep 10
 			} > /dev/null 2>&1
 		fi
 	}
 
-	# getting all PHP version from ISP panel and processing tweaks
-	isp_all_php_version_tweak() {	
-			
-			$MGR_CTL phpversions | grep -E 'apache=on|fpm=on' | awk '{print $1}' | grep -o -P '(?<=key=).*' | while read php_version; do 
+	# getting PHP versions that actually need tweaking
+	isp_get_php_versions_to_tweak() {
+		local php_version
+
+		PHP_VERSIONS_TO_TWEAK=()
+
+		while IFS= read -r php_version; do
+			[[ -z "$php_version" ]] && continue
+
+			if isp_php_tweak_required "$php_version"; then
+				PHP_VERSIONS_TO_TWEAK+=("$php_version")
+			fi
+		done < <($MGR_CTL phpversions | grep -E 'apache=on|fpm=on' | awk '{for (i=1; i<=NF; i++) if ($i ~ /^key=/) {sub(/^key=/, "", $i); print $i}}')
+	}
+
+	# getting MySQL versions that actually need tweaking
+	isp_get_mysql_versions_to_tweak() {
+		local mysql_version
+
+		MYSQL_VERSIONS_TO_TWEAK=()
+
+		while IFS= read -r mysql_version; do
+			[[ -z "$mysql_version" ]] && continue
+
+			if isp_mysql_tweak_required "$mysql_version"; then
+				MYSQL_VERSIONS_TO_TWEAK+=("$mysql_version")
+			fi
+		done < <($MGR_CTL db.server | grep -E 'type=mysql' | awk '{for (i=1; i<=NF; i++) if ($i ~ /^name=/) {sub(/^name=/, "", $i); print $i}}')
+	}
+
+	# tweak only PHP versions from the mismatch list
+	isp_all_php_version_tweak() {
+		local php_version
+
+		for php_version in "${PHP_VERSIONS_TO_TWEAK[@]}"; do
 			printf "\nTweaking ${php_version}"
-			isp_php_tweak ${php_version}
+			isp_php_tweak "$php_version"
 			printf " - ${GC}DONE${NC}"
-			done
-			echo
+		done
+		echo
 	}
 
-	# getting all MySQL version from ISP panel and processing tweaks
+	# tweak only MySQL versions from the mismatch list
 	isp_all_mysql_version_tweak() {
-			$MGR_CTL db.server | grep -E 'type=mysql' | awk '{print $2}' | grep -o -P '(?<=name=).*' | while read mysql_version; do 
+		local mysql_version
+
+		for mysql_version in "${MYSQL_VERSIONS_TO_TWEAK[@]}"; do
 			printf "\nTweaking ${mysql_version}"
-			isp_mysql_tweak ${mysql_version}
+			isp_mysql_tweak "$mysql_version"
 			printf " - ${GC}DONE${NC}"
-			done
-			echo
+		done
+		echo
 	}
 
-	printf "\n${GC}Tweaking PHP include:${NC}\nmax_execution_time = 300s\npost_max_size = 1024m\nupload_max_filesize = 1024m\nmemory_limit = 1024m\nopcache.revalidate_freq = 0\nmax_input_vars = 150000\nopcache.max_accelerated_files = 100000\nopcache.memory_consumption = 300MB\n\nand enable PHP extensions: opcache (not for PHP 5x), mysql, memcached, ioncube, imagick, bcmath, xsl\n"
+	# detect PHP and MySQL settings that need tweaking
+	isp_get_php_versions_to_tweak
+	isp_get_mysql_versions_to_tweak
 
-	printf "\n${GC}Tweaking MySQL include:${NC}\ninnodb_strict_mode = off\nsql_mode = ''\ninnodb_flush_method = O_DIRECT\ntransaction_isolation = READ-COMMITTED\ninnodb_flush_log_at_trx_commit = 2\n\nand disable binlog if no replicas exists\n"
+	# stop if no PHP or MySQL settings need tweaking
+	if [[ ${#PHP_VERSIONS_TO_TWEAK[@]} -eq 0 && ${#MYSQL_VERSIONS_TO_TWEAK[@]} -eq 0 ]]; then
+		printf "\nAll PHP and MySQL settings are ${GC}already configured${NC}\n"
+		return 0
+	fi
+
+	# show PHP versions and settings that actually need tweaking
+	if [[ ${#PHP_VERSIONS_TO_TWEAK[@]} -gt 0 ]]; then
+		printf "\n${GC}PHP versions requiring tweaks:${NC}\n"
+
+		for php_version in "${PHP_VERSIONS_TO_TWEAK[@]}"; do
+			isp_php_tweak_required "$php_version"
+			printf ' - %s (%s)\n' "$php_version" "$(IFS=', '; echo "${PHP_TWEAKS_REQUIRED[*]}")"
+		done
+
+		printf "\n${GC}Tweaking PHP include:${NC}\nmax_execution_time = 300s (1800s for native)\npost_max_size = 1024m (2048m for native)\nupload_max_filesize = 1024m (2048m for native)\nmemory_limit = 1024m (2048m for native)\nopcache.revalidate_freq = 0\nmax_input_vars = 150000\nopcache.max_accelerated_files = 100000\nopcache.memory_consumption = 300MB\n\nand enable PHP extensions: opcache (not for PHP 5x), mysql (PHP 5x only), memcache, memcached, redis, ioncube, imagick, bcmath, xsl\n"
+	fi
+
+	if [[ ${#MYSQL_VERSIONS_TO_TWEAK[@]} -gt 0 ]]; then
+		printf "\n${GC}MySQL versions requiring tweaks:${NC}\n"
+		printf ' - %s\n' "${MYSQL_VERSIONS_TO_TWEAK[@]}"
+
+		printf "\n${GC}Tweaking MySQL include:${NC}\ninnodb_strict_mode = off\nsql_mode = ''\ninnodb_flush_method = O_DIRECT\ntransaction_isolation = READ-COMMITTED\ninnodb_flush_log_at_trx_commit = 2\n\nand disable binlog if no replicas exists\n"
+	fi
 
 	echo
 	printf "${GC}"
-	printf "\nApply above tweaks to all PHP version (and MySQL) or exact version ?\n"
+	printf "\nApply above tweaks to ?\n"
 	printf "${NC}"
-	
-	options=("All installed PHP and MySQL" "All installed PHP only" "All installed MySQL only" "Exact installed PHP and MySQL versions" "Skip")
+
+	options=()
+
+	if [[ ${#PHP_VERSIONS_TO_TWEAK[@]} -gt 0 && ${#MYSQL_VERSIONS_TO_TWEAK[@]} -gt 0 ]]; then
+		options+=("All installed PHP and MySQL")
+		options+=("All installed PHP")
+		options+=("All installed MySQL")
+		options+=("Exact installed PHP and MySQL versions")
+	elif [[ ${#PHP_VERSIONS_TO_TWEAK[@]} -gt 0 ]]; then
+		options+=("All installed PHP")
+		options+=("Exact installed PHP version")
+	elif [[ ${#MYSQL_VERSIONS_TO_TWEAK[@]} -gt 0 ]]; then
+		options+=("All installed MySQL")
+		options+=("Exact installed MySQL version")
+	fi
+
+	options+=("Skip")
 
 	select opt in "${options[@]}"; do
 	case $opt in
 
-		"All installed MySQL only")
+		"All installed MySQL")
 
 			# applying bugfixes
 			isp_mysql_include_bugfix
@@ -2134,14 +2564,14 @@ if [[ -f $MGR_BIN ]]; then
 			break
 			;;
 
-		"All installed PHP only")
+		"All installed PHP")
 
 			# run all php versions tweak
 			isp_all_php_version_tweak
 
 			break
 			;;
-	
+
 		"All installed PHP and MySQL")
 
 			# applying bugfixes
@@ -2156,36 +2586,29 @@ if [[ -f $MGR_BIN ]]; then
 
 			break
 			;;
-	
-		"Exact installed PHP and MySQL versions")
+
+		"Exact installed PHP and MySQL versions"|"Exact installed PHP version"|"Exact installed MySQL version")
+
 			isp_mysql_include_bugfix
 			isp_mysqldump_tweak
-			
-			printf "\n${GC}PHP${NC}\n"
-			# get isp panel installed php versions into the array phpversions
-			phpversions=(); while IFS= read -r version; do phpversions+=( "$version" ); done < <( $MGR_CTL phpversions | grep -E 'apache=on|fpm=on' | awk '{print $1}' | grep -o -P '(?<=key=).*')
-			phpversions+=('Skip')
-			
-			# check that array not empty
-			if [[ ${#phpversions[@]} -eq 0 ]]
-			then
-				EXIT_STATUS=1
-				printf "\n${RC}ERROR - Array phpversions empty. Check that PHP versions exists in ISP Manager panel.${NC}\n"
-			else
-				# generating menu from array and user choosen php version to $php_choosen_version and apply
+
+			if [[ ${#PHP_VERSIONS_TO_TWEAK[@]} -gt 0 ]]; then
+				printf "\n${GC}PHP${NC}\n"
+
+				phpversions=("${PHP_VERSIONS_TO_TWEAK[@]}")
+				phpversions+=('Skip')
+
 				PS3='Choose PHP version to tweak:'
-				select php_choosen_version in "${phpversions[@]}"
-				do
-					if [[ $php_choosen_version == Skip || -z $php_choosen_version ]] 
-					then
+				select php_choosen_version in "${phpversions[@]}"; do
+					if [[ $php_choosen_version == "Skip" || -z $php_choosen_version ]]; then
 						break
 					else
 						printf "\nTweaking ${php_choosen_version}"
 						EXIT_STATUS=0
 						trap 'EXIT_STATUS=1' ERR
 
-						isp_php_tweak ${php_choosen_version}
-						
+						isp_php_tweak "$php_choosen_version"
+
 						# todo
 						#check_exit_and_restore_func
 						printf " - ${GC}DONE${NC}\n"
@@ -2193,53 +2616,46 @@ if [[ -f $MGR_BIN ]]; then
 					fi
 				done
 			fi
-			
-			# get isp panel installed mysql versions into the array mysqlversions
-			mysqlversions=(); while IFS= read -r version; do mysqlversions+=( "$version" ); done < <( $MGR_CTL db.server | grep -E 'type=mysql' | awk '{print $2}' | grep -o -P '(?<=name=).*')
-			mysqlversions+=('Skip')
-			
-			# check that array not empty
-			if [[ ${#mysqlversions[@]} -eq 0 ]]
-			then
-				EXIT_STATUS=1
-				printf "\n${RC}ERROR - Array mysqlversions empty. Check that MySQL versions exists in ISP Manager panel.${NC}\n"
-			else
+
+			if [[ ${#MYSQL_VERSIONS_TO_TWEAK[@]} -gt 0 ]]; then
 				printf "\n${GC}MySQL${NC}\n"
-			
-				# generating menu from array and user choosen mysql version to $mysql_choosen_version and apply
+
+				mysqlversions=("${MYSQL_VERSIONS_TO_TWEAK[@]}")
+				mysqlversions+=('Skip')
+
 				PS3='Choose MySQL version to tweak:'
-				select mysql_choosen_version in "${mysqlversions[@]}"
-				do
-					if [[ $mysql_choosen_version == Skip || -z $mysql_choosen_version ]] 
-					then
-						break 2
+				select mysql_choosen_version in "${mysqlversions[@]}"; do
+					if [[ $mysql_choosen_version == "Skip" || -z $mysql_choosen_version ]]; then
+						break
 					else
 						printf "\nTweaking ${mysql_choosen_version}"
 						EXIT_STATUS=0
 						trap 'EXIT_STATUS=1' ERR
 
-						isp_mysql_tweak ${mysql_choosen_version}
-			
+						isp_mysql_tweak "$mysql_choosen_version"
+
 						printf " - ${GC}DONE${NC}\n"
-						break 2
+						break
 					fi
 				done
 			fi
+
+			break
 			;;
-	
-			"Skip")
-	
+
+		"Skip")
+
 			# user chose not to tweak PHP nor MySQL
 			EXIT_STATUS=0
 			printf "Tweak was canceled by user choice\n"
 			break
 			;;
-	
-			 	*)
+
+		*)
 			# bad key
 			printf "${RC}Bad key, boozar.${NC}\n"
 			;;
-		esac
+	esac
 	done
 fi
 }
@@ -2253,16 +2669,13 @@ _docker_mysql_q() {
 # tweak innodb_buffer_pool_size
 tweak_innodb_buffer_pool_func() {
 
-	echo
-	printf "\n${GC}Tweaking innodb_buffer_pool_size${NC}\n"
-
 	local mem_total_mb=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 1024 ))
 	local max_allowed_mb=$(( mem_total_mb * 70 / 100 ))
 	local chunk_mb=128
 	local chunk_bytes=$(( chunk_mb * 1024 * 1024 ))
 
 	declare -A ISP_KIND=()
-	if [[ -f $MGR_BIN ]]; then
+	if [[ -f "$MGR_BIN" ]]; then
 		while IFS= read -r line; do
 			local nm
 			nm=$(echo "$line" | grep -oP '(?<=name=)\S+' | head -n1 | tr -d '"')
@@ -2456,6 +2869,13 @@ tweak_innodb_buffer_pool_func() {
 		INST_SKIP+=("$skip")
 	done
 
+	if ! printf '%s\n' "${INST_SKIP[@]}" | grep -q '^0$'; then
+		printf "\nTweak innodb_buffer_pool_size not needed or was ${GC}already done${NC}\n"
+		return 0
+	else
+		printf "\nTweaking ${GC}innodb_buffer_pool_size${NC}\n"
+	fi
+
 	# --- overview ---
 	printf "\nBudget (70%% of %s MB RAM):${GC} %s MB${NC}\n" "$mem_total_mb" "$max_allowed_mb"
 	printf "Found ${GC}%d${NC} MySQL instance(s):\n" "${#INST_KIND[@]}"
@@ -2595,7 +3015,7 @@ tweak_innodb_buffer_pool_func() {
 # tweak isp manager fpm
 ispmanager_tweak_nginx_apache_php_fpm_func() {
 
-if [[ -f $MGR_BIN ]]; then
+if [[ -f "$MGR_BIN" ]]; then
 
 	# lic validation
 	if ! isp_panel_check_license_version; then
@@ -2613,7 +3033,7 @@ if [[ -f $MGR_BIN ]]; then
 	local search_pattern='return[[:space:]]+301.*\$host:443\$request_uri'
 	local sed_pattern='s@\$host:443\$request_uri;@\$host\$request_uri;@i'
 
-	if grep -RiIlE "$search_pattern" /etc/nginx/* >/dev/null 2>&1; then
+	if grep -RiIlE "$search_pattern" /etc/nginx/* | grep -Fvx '/etc/nginx/modules-includes/nginx_proxy/nginx_proxy.conf' >/dev/null 2>&1; then
 		echo
 		read -p "Apply SEO redirect ISP Manager fix (remove 443 port from it) ? [Y/n] " -n 1 -r
 		echo
@@ -2625,9 +3045,9 @@ if [[ -f $MGR_BIN ]]; then
 			fi
 
 			printf "Running"
-			grep -RiIlE "${search_pattern}" /etc/nginx/* | xargs -r sed -i "$sed_pattern"
+			grep -RiIlE "${search_pattern}" /etc/nginx/* | grep -Fvx '/etc/nginx/modules-includes/nginx_proxy/nginx_proxy.conf' | xargs -r sed -i "$sed_pattern"
 
-			if grep -RiIlE "${search_pattern}" /etc/nginx/* >/dev/null 2>&1; then
+			if grep -RiIlE "${search_pattern}" /etc/nginx/* | grep -Fvx '/etc/nginx/modules-includes/nginx_proxy/nginx_proxy.conf' >/dev/null 2>&1; then
 				printf " - ${RC}FAIL${NC}\n"
 				printf "\n${RC}Error:${NC} Cannot apply SEO redirect ISP Manager fix\n${search_pattern} still exists in nginx configs\n"
 			else
@@ -3105,8 +3525,7 @@ disable_tls13_func /etc/nginx/*
 enable_http2_func() {
 
 	# check and enable http/2
-	echo
-	nginx -T 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qP 'http2\s+on' || { read -p "Enable HTTP/2? [Y/n] " -n 1 -r; [[ ! $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]] && { grep -riIl '^[[:space:]]*#.*http2\s\+on' /etc/nginx/* 2>/dev/null | xargs -r sed -Ei 's/^[[:space:]]*#.*(http2\s+on)/\1/'; sed -i 's/http2\s\+off;/http2 on;/g' $NGINX_CONF_FILE 2>/dev/null; grep -qP 'http2\s+on' $NGINX_CONF_FILE 2>/dev/null || sed -i '/^http\s*{/a \    http2 on;' $NGINX_CONF_FILE 2>/dev/null; if nginx -t 2>&1 | grep -q "emerg"; then echo "http2 on; failed, trying listen ... http2"; sed -i '/^\s*http2\s\+on;/d' $NGINX_CONF_FILE; grep -riIl 'listen\s\+[^;]*ssl' /etc/nginx/* 2>/dev/null | xargs -r sed -Ei '/http2/! s/(listen\s+[^;]*ssl)(\s*;)/\1 http2\2/'; nginx -t &>/dev/null && systemctl restart nginx >/dev/null && printf "Result: ${GC}OK${NC} (listen ... http2;)"; else systemctl restart nginx >/dev/null && printf "Result: ${GC}OK${NC} (http2 on;)"; fi } }
+	nginx -T 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qP 'http2\s+on' || { echo; read -p "Enable HTTP/2? [Y/n] " -n 1 -r; [[ ! $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]] && { grep -riIl '^[[:space:]]*#.*http2\s\+on' /etc/nginx/* 2>/dev/null | xargs -r sed -Ei 's/^[[:space:]]*#.*(http2\s+on)/\1/'; sed -i 's/http2\s\+off;/http2 on;/g' $NGINX_CONF_FILE 2>/dev/null; grep -qP 'http2\s+on' $NGINX_CONF_FILE 2>/dev/null || sed -i '/^http\s*{/a \    http2 on;' $NGINX_CONF_FILE 2>/dev/null; if nginx -t 2>&1 | grep -q "emerg"; then echo "http2 on; failed, trying listen ... http2"; sed -i '/^\s*http2\s\+on;/d' $NGINX_CONF_FILE; grep -riIl 'listen\s\+[^;]*ssl' /etc/nginx/* 2>/dev/null | xargs -r sed -Ei '/http2/! s/(listen\s+[^;]*ssl)(\s*;)/\1 http2\2/'; nginx -t &>/dev/null && systemctl restart nginx >/dev/null && printf "Result: ${GC}OK${NC} (listen ... http2;)"; else systemctl restart nginx >/dev/null && printf "Result: ${GC}OK${NC} (http2 on;)"; fi } }
 }
 
 disable_tls13_func() {
@@ -3115,8 +3534,7 @@ disable_tls13_func() {
 	[[ ${#search_paths[@]} -eq 0 ]] && search_paths=(/etc/nginx/*)
 
 	# check and disable tlsv1.3
-	echo
-	nginx -T 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qP 'ssl_protocols.*TLSv1\.3' && { read -p "Disable TLSv1.3? [Y/n] " -n 1 -r; [[ ! $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]] && { nginx -t &>/dev/null && grep -riIl '^[[:space:]]*ssl_protocols.*TLSv1\.3' "${search_paths[@]}" 2>/dev/null | xargs -r sed -Ei '/^[[:space:]]*#/!{/TLSv1\.3/ {h;s/^/#/;p;g;s/[[:space:]]*TLSv1\.3//g;}}' && nginx -t &>/dev/null && systemctl restart nginx >/dev/null && printf "Result: " && { nginx -T 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qP 'ssl_protocols.*TLSv1\.3' && printf "${RC}FAIL${NC} (TLSv1.3 still enabled)" || printf "${GC}OK${NC} (TLSv1.3 disabled)"; }; }; }
+	nginx -T 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qP 'ssl_protocols.*TLSv1\.3' && { echo; read -p "Disable TLSv1.3? [Y/n] " -n 1 -r; [[ ! $REPLY =~ ^([Nn]|$'\xd1\x82'|$'\xd0\xa2')$ ]] && { nginx -t &>/dev/null && grep -riIl '^[[:space:]]*ssl_protocols.*TLSv1\.3' "${search_paths[@]}" 2>/dev/null | xargs -r sed -Ei '/^[[:space:]]*#/!{/TLSv1\.3/ {h;s/^/#/;p;g;s/[[:space:]]*TLSv1\.3//g;}}' && nginx -t &>/dev/null && systemctl restart nginx >/dev/null && printf "Result: " && { nginx -T 2>/dev/null | grep -v '^[[:space:]]*#' | grep -qP 'ssl_protocols.*TLSv1\.3' && printf "${RC}FAIL${NC} (TLSv1.3 still enabled)" || printf "${GC}OK${NC} (TLSv1.3 disabled)"; }; }; }
 }
 
 # tweaker add nginx bad robot conf
@@ -3159,7 +3577,7 @@ tweak_add_nginx_bad_robot_conf_func() {
 
 		# bad_robot.conf file path depending the environment
 		# if ISP Manager
-		if [[ -f $MGR_BIN ]]; then
+		if [[ -f "$MGR_BIN" ]]; then
 			local NGINX_BAD_ROBOT_FILE_LOCAL="/etc/nginx/vhosts-includes/bad_robot.conf"
 			local NGINX_BAD_ROBOT_MAP_FILE_LOCAL="/etc/nginx/conf.d/bad_robot_map.conf"
 		# if Bitrix
@@ -3194,7 +3612,7 @@ tweak_add_nginx_bad_robot_conf_func() {
 				fi
 
 				# if ISP Manager
-				if [[ -f $MGR_BIN ]]; then
+				if [[ -f "$MGR_BIN" ]]; then
 					true
 
 				# if Bitrix
